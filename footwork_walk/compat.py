@@ -390,6 +390,10 @@ def clear_bone_transform_fcurves(channelbag, bone_names: set[str]) -> None:
 
 
 _INTERP_ENUM_CACHE: dict[str, int] = {}
+_HANDLE_TYPE_ENUM_CACHE: dict[str, int] = {}
+
+VALID_HANDLE_TYPES = ("AUTO_CLAMPED", "AUTO", "VECTOR", "ALIGNED", "FREE")
+VALID_INTERPOLATIONS = ("BEZIER", "LINEAR", "CONSTANT")
 
 
 def _interp_enum_value(interp: str) -> int:
@@ -407,6 +411,59 @@ def _interp_enum_value(interp: str) -> int:
     return _INTERP_ENUM_CACHE.get(interp, 1)
 
 
+def _handle_type_enum_value(handle_type: str) -> int:
+    code = _HANDLE_TYPE_ENUM_CACHE.get(handle_type)
+    if code is not None:
+        return code
+    try:
+        enum_items = bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items
+        for item in enum_items:
+            _HANDLE_TYPE_ENUM_CACHE[item.identifier] = int(item.value)
+    except Exception:
+        _HANDLE_TYPE_ENUM_CACHE.setdefault("FREE", 0)
+        _HANDLE_TYPE_ENUM_CACHE.setdefault("ALIGNED", 1)
+        _HANDLE_TYPE_ENUM_CACHE.setdefault("VECTOR", 2)
+        _HANDLE_TYPE_ENUM_CACHE.setdefault("AUTO", 3)
+        _HANDLE_TYPE_ENUM_CACHE.setdefault("AUTO_CLAMPED", 4)
+    return _HANDLE_TYPE_ENUM_CACHE.get(handle_type, 4)
+
+
+def _apply_handles_fast(
+    kps,
+    n: int,
+    left_types: Sequence[str],
+    right_types: Sequence[str],
+) -> None:
+    """Fast vectorized setter for Bezier handle_left_type and handle_right_type."""
+    if n <= 0:
+        return
+    try:
+        l_codes = np.array([_handle_type_enum_value(t) for t in left_types], dtype=np.int32)
+        r_codes = np.array([_handle_type_enum_value(t) for t in right_types], dtype=np.int32)
+        kps.foreach_set("handle_left_type", l_codes)
+        kps.foreach_set("handle_right_type", r_codes)
+    except Exception:
+        for kp, lt, rt in zip(kps, left_types, right_types):
+            kp.handle_left_type = lt
+            kp.handle_right_type = rt
+
+
+def _apply_uniform_handles_fast(kps, n: int, handle_type: str) -> None:
+    """Fast vectorized setter for uniform Bezier handle types."""
+    if n <= 0:
+        return
+    ht = handle_type if handle_type in VALID_HANDLE_TYPES else "AUTO_CLAMPED"
+    try:
+        code = _handle_type_enum_value(ht)
+        arr = np.full(n, code, dtype=np.int32)
+        kps.foreach_set("handle_left_type", arr)
+        kps.foreach_set("handle_right_type", arr)
+    except Exception:
+        for kp in kps:
+            kp.handle_left_type = ht
+            kp.handle_right_type = ht
+
+
 def write_fcurve_samples(
     channelbag,
     data_path: str,
@@ -415,8 +472,9 @@ def write_fcurve_samples(
     values: Sequence[float],
     group_name: str = "",
     interpolation: str = "LINEAR",
+    handle_type: str = "AUTO_CLAMPED",
 ) -> None:
-    """Create/replace an F-curve in ``channelbag`` with batched keyframe coordinates."""
+    """Create/replace an F-curve in ``channelbag`` with batched keyframe coordinates & handle types."""
     fc = channelbag.fcurves.ensure(data_path, index=index, group_name=group_name)
     n = len(frames)
     if n == 0:
@@ -446,14 +504,10 @@ def write_fcurve_samples(
         kps.add(n)
 
     kps.foreach_set("co", coords)
+    interp_arr = np.full(n, _interp_enum_value(interpolation), dtype=np.int32)
+    kps.foreach_set("interpolation", interp_arr)
     if interpolation == "BEZIER":
-        for kp in kps:
-            kp.interpolation = "BEZIER"
-            kp.handle_left_type = "AUTO_CLAMPED"
-            kp.handle_right_type = "AUTO_CLAMPED"
-    else:
-        interp_arr = np.full(n, _interp_enum_value(interpolation), dtype=np.int32)
-        kps.foreach_set("interpolation", interp_arr)
+        _apply_uniform_handles_fast(kps, n, handle_type)
 
     fc.update()
 
@@ -466,6 +520,7 @@ def batch_write_fcurves_f32(
     n_frames: int,
     interpolation: str = "LINEAR",
     clear_inactive: bool = True,
+    handle_type: str = "AUTO_CLAMPED",
 ) -> int:
     """Write all active ``out_coords`` rows to ``channelbag`` via fixed-size RNA foreach_set.
 
@@ -522,6 +577,7 @@ def batch_write_fcurves_f32(
         and cache_entry["f0"] == f0
         and cache_entry["fn"] == fn
         and cache_entry["interpolation"] == interpolation
+        and cache_entry.get("handle_type") == handle_type
         and cache_entry["n_fcurves"] == len(channelbag.fcurves)
     ):
         cache_hit = True
@@ -582,7 +638,7 @@ def batch_write_fcurves_f32(
             kps = fc.keyframe_points
             kps_len = len(kps)
 
-        if bool(is_flat_arr[r]) and target_interp != "BEZIER":
+        if bool(is_flat_arr[r]):
             v0 = float(y0_arr[r])
             if cache_hit and kps_len == 2 and r in flat_vals and abs(flat_vals[r] - v0) <= 1e-7:
                 written += 1
@@ -600,6 +656,8 @@ def batch_write_fcurves_f32(
                 if interp_2_std is None:
                     interp_2_std = np.full(2, std_code, dtype=np.int32)
                 kps.foreach_set("interpolation", interp_2_std)
+                if target_interp == "BEZIER":
+                    _apply_uniform_handles_fast(kps, 2, "VECTOR")
             fc.update()
             flat_vals[r] = v0
             written += 1
@@ -633,20 +691,16 @@ def batch_write_fcurves_f32(
             kps.add(n_frames)
 
         kps.foreach_set("co", row_buf)
-        if target_interp == "BEZIER":
-            for kp in kps:
-                kp.interpolation = "BEZIER"
-                kp.handle_left_type = "AUTO_CLAMPED"
-                kp.handle_right_type = "AUTO_CLAMPED"
+        if is_const:
+            if interp_const_arr is None:
+                interp_const_arr = np.full(n_frames, const_code, dtype=np.int32)
+            kps.foreach_set("interpolation", interp_const_arr)
         else:
-            if is_const:
-                if interp_const_arr is None:
-                    interp_const_arr = np.full(n_frames, const_code, dtype=np.int32)
-                kps.foreach_set("interpolation", interp_const_arr)
-            else:
-                if interp_std_arr is None:
-                    interp_std_arr = np.full(n_frames, std_code, dtype=np.int32)
-                kps.foreach_set("interpolation", interp_std_arr)
+            if interp_std_arr is None:
+                interp_std_arr = np.full(n_frames, std_code, dtype=np.int32)
+            kps.foreach_set("interpolation", interp_std_arr)
+            if target_interp == "BEZIER":
+                _apply_uniform_handles_fast(kps, n_frames, handle_type)
 
         fc.update()
         written += 1
@@ -657,6 +711,7 @@ def batch_write_fcurves_f32(
         "f0": f0,
         "fn": fn,
         "interpolation": interpolation,
+        "handle_type": handle_type,
         "n_fcurves": len(channelbag.fcurves),
         "fcs": cached_fcs,
         "flat_vals": flat_vals,
@@ -672,6 +727,7 @@ def decompose_and_write_bone_matrices(
     interpolation: str = "LINEAR",
     write_scale: Optional[bool] = None,
     skip_zero_location: bool = False,
+    handle_type: str = "AUTO_CLAMPED",
 ) -> None:
     """Decompose ``matrix_basis`` matrices and batch-write location/rotation/scale F-curves."""
     n = len(frames)
@@ -767,6 +823,7 @@ def decompose_and_write_bone_matrices(
                 vals,
                 group_name=bname,
                 interpolation=interpolation,
+                handle_type=handle_type,
             )
 
     if rot_mode == "QUATERNION":
@@ -785,6 +842,7 @@ def decompose_and_write_bone_matrices(
             vals,
             group_name=bname,
             interpolation=interpolation,
+            handle_type=handle_type,
         )
 
     should_write_scale = scale_deviates if write_scale is None else write_scale
@@ -799,6 +857,7 @@ def decompose_and_write_bone_matrices(
                 vals,
                 group_name=bname,
                 interpolation=interpolation,
+                handle_type=handle_type,
             )
 
 
@@ -1279,11 +1338,442 @@ def _rdp_indices(points: Sequence[tuple[float, float]], tol: float) -> list[int]
     return [i for i, flag in enumerate(keep) if flag]
 
 
+def compute_clean_keyframe_indices(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    tol: float = 1e-3,
+    preserve_extrema: bool = True,
+    preserve_plateaus: bool = True,
+    step_interval: int = 0,
+    rdp_fn=None,
+) -> list[int]:
+    """Compute animator-clean sparse keyframe indices preserving contact plateaus & peaks.
+
+    Pure Python/math routine (unit-testable offline) that:
+    - Collapses flat curves to ``[0, n-1]``
+    - Preserves entry & exit frames of flat contact plateaus (zero foot sliding!)
+    - Preserves local minima/maxima (stride peaks, lift peaks, hip bob extremes)
+    - Simplifies remaining spans with RDP (Rust or Python) or fixed pose intervals.
+    """
+    n = min(len(xs), len(ys))
+    if n <= 2:
+        return list(range(n))
+
+    y_min = min(ys)
+    y_max = max(ys)
+    flat_eps = max(1e-6, tol * 0.25)
+    if (y_max - y_min) <= flat_eps:
+        return [0, n - 1]
+
+    keep_set: set[int] = {0, n - 1}
+
+    # 1. Preserve flat contact plateaus (entry & exit transition frames)
+    if preserve_plateaus:
+        run_start = 0
+        for i in range(1, n):
+            if abs(ys[i] - ys[run_start]) <= flat_eps:
+                continue
+            if i - 1 - run_start >= 2:
+                keep_set.add(run_start)
+                keep_set.add(i - 1)
+            run_start = i
+        if (n - 1) - run_start >= 2:
+            keep_set.add(run_start)
+            keep_set.add(n - 1)
+
+    # 2. Preserve local extrema (peaks & valleys) for clean Graph Editor editing
+    if preserve_extrema:
+        prom_eps = max(1e-6, tol * 0.45)
+        for i in range(1, n - 1):
+            dl = ys[i] - ys[i - 1]
+            dr = ys[i + 1] - ys[i]
+            if (dl > prom_eps and dr < -prom_eps) or (dl < -prom_eps and dr > prom_eps):
+                keep_set.add(i)
+            elif abs(dl) > prom_eps and abs(dr) <= prom_eps:
+                # Peak entering a short flat cap
+                j = i + 1
+                while j < n - 1 and abs(ys[j + 1] - ys[i]) <= prom_eps:
+                    j += 1
+                if j < n - 1:
+                    exit_d = ys[j + 1] - ys[j]
+                    if (dl > 0.0 and exit_d < -prom_eps) or (dl < 0.0 and exit_d > prom_eps):
+                        keep_set.add(i)
+                        if j != i:
+                            keep_set.add(j)
+
+    # 3. Pose-interval mode or RDP simplification
+    if step_interval > 0:
+        for i in range(0, n, step_interval):
+            keep_set.add(i)
+    else:
+        kept_rdp = None
+        if rdp_fn is not None:
+            kept_rdp = rdp_fn(xs, ys, tol)
+        if kept_rdp is None:
+            pts = [(float(xs[i]), float(ys[i])) for i in range(n)]
+            kept_rdp = _rdp_indices(pts, tol)
+        keep_set.update(int(idx) for idx in kept_rdp if 0 <= int(idx) < n)
+
+    return sorted(keep_set)
+
+
+def compute_smart_contact_handle_types(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    kept_indices: Sequence[int],
+    base_handle_type: str = "AUTO_CLAMPED",
+    smart_contact_handles: bool = True,
+    flat_eps: float = 1e-4,
+) -> tuple[list[str], list[str]]:
+    """Compute per-keyframe ``(left_handle_types, right_handle_types)`` for Bezier F-curves.
+
+    When ``smart_contact_handles`` is enabled, flat stance plateaus receive ``VECTOR``
+    handles on their inward plateau side (preventing Bezier overshoot/foot floor dipping),
+    while swing/motion sides retain ``base_handle_type`` for smooth curves.
+    """
+    ht = base_handle_type if base_handle_type in VALID_HANDLE_TYPES else "AUTO_CLAMPED"
+    nk = len(kept_indices)
+    left_types = [ht] * nk
+    right_types = [ht] * nk
+    if not smart_contact_handles or nk < 2 or ht == "VECTOR":
+        return left_types, right_types
+
+    n_src = len(ys)
+    for k in range(nk - 1):
+        i0 = int(kept_indices[k])
+        i1 = int(kept_indices[k + 1])
+        if i0 < 0 or i1 >= n_src or i1 <= i0:
+            continue
+        y0 = float(ys[i0])
+        y1 = float(ys[i1])
+        if abs(y1 - y0) > flat_eps:
+            continue
+        # Confirm every intermediate sample stays within flat_eps of the plateau
+        is_flat_seg = True
+        for j in range(i0 + 1, i1):
+            if abs(float(ys[j]) - y0) > flat_eps:
+                is_flat_seg = False
+                break
+        if is_flat_seg:
+            right_types[k] = "VECTOR"
+            left_types[k + 1] = "VECTOR"
+
+    # Avoid Blender handle conflict where one side is VECTOR and opposite is ALIGNED
+    if ht == "ALIGNED":
+        for k in range(nk):
+            if left_types[k] == "VECTOR" and right_types[k] == "ALIGNED":
+                right_types[k] = "AUTO_CLAMPED"
+            elif right_types[k] == "VECTOR" and left_types[k] == "ALIGNED":
+                left_types[k] = "AUTO_CLAMPED"
+
+    return left_types, right_types
+
+
+def _is_custom_prop_fcurve(fc) -> bool:
+    dp = getattr(fc, "data_path", "")
+    return dp.endswith("]")
+
+
+def clean_channelbag_keyframes(
+    channelbag,
+    bone_names: Optional[Iterable[str]] = None,
+    pos_tol: float = 0.0015,
+    rot_tol: float = 0.004,
+    interpolation: str = "BEZIER",
+    handle_type: str = "AUTO_CLAMPED",
+    preserve_extrema: bool = True,
+    smart_contact_handles: bool = True,
+    step_interval: int = 0,
+) -> tuple[int, int]:
+    """Generate clean, sparse, animator-editable keyframes with chosen interpolation & handle types.
+
+    Preserves CONSTANT custom-property switches (e.g. Rigify IK_FK/IK_Stretch) untouched.
+    Returns ``(keys_before, keys_after)``.
+    """
+    if channelbag is None:
+        return 0, 0
+
+    invalidate_bag_write_cache(channelbag)
+    from . import rust_backend
+
+    filter_bones = set(bone_names) if bone_names is not None else None
+    interp = interpolation if interpolation in VALID_INTERPOLATIONS else "BEZIER"
+    ht = handle_type if handle_type in VALID_HANDLE_TYPES else "AUTO_CLAMPED"
+    use_rust = rust_backend.is_available()
+
+    def _rdp_rust_cb(xs_arr, ys_arr, tol_v):
+        if use_rust:
+            return rust_backend.rdp_indices_2d_rust(xs_arr, ys_arr, tol_v)
+        return None
+
+    before_total = 0
+    after_total = 0
+
+    for fc in channelbag.fcurves:
+        kps = fc.keyframe_points
+        n = len(kps)
+        before_total += n
+        if n <= 1:
+            after_total += n
+            continue
+
+        # Never alter CONSTANT custom property switches (Rigify IK_FK / IK_Stretch)
+        if _is_custom_prop_fcurve(fc):
+            after_total += n
+            continue
+
+        bname, suffix = extract_pose_bone_from_data_path(fc.data_path)
+        if filter_bones is not None and bname not in filter_bones:
+            after_total += n
+            continue
+
+        tol = float(rot_tol if "rotation" in suffix else pos_tol)
+        raw_coords = np.empty(2 * n, dtype=np.float32)
+        kps.foreach_get("co", raw_coords)
+        xs = raw_coords[0::2]
+        ys = raw_coords[1::2]
+
+        if n == 2:
+            kept = [0, 1]
+        else:
+            kept = compute_clean_keyframe_indices(
+                xs,
+                ys,
+                tol=tol,
+                preserve_extrema=preserve_extrema,
+                preserve_plateaus=True,
+                step_interval=max(0, int(step_interval)),
+                rdp_fn=_rdp_rust_cb if use_rust else None,
+            )
+
+        kept_idx = np.asarray(kept, dtype=np.int32)
+        nk = int(kept_idx.size)
+        out_coords = np.empty(2 * nk, dtype=np.float32)
+        out_coords[0::2] = xs[kept_idx]
+        out_coords[1::2] = ys[kept_idx]
+
+        if len(kps) != nk:
+            kps.clear()
+            kps.add(nk)
+        kps.foreach_set("co", out_coords)
+
+        interp_arr = np.full(nk, _interp_enum_value(interp), dtype=np.int32)
+        kps.foreach_set("interpolation", interp_arr)
+        if interp == "BEZIER":
+            l_types, r_types = compute_smart_contact_handle_types(
+                xs,
+                ys,
+                kept,
+                base_handle_type=ht,
+                smart_contact_handles=smart_contact_handles,
+                flat_eps=max(1e-5, tol * 0.5),
+            )
+            _apply_handles_fast(kps, nk, l_types, r_types)
+        fc.update()
+        after_total += nk
+
+    return before_total, after_total
+
+
+def apply_fcurve_handle_types(
+    channelbag,
+    interpolation: str = "BEZIER",
+    handle_type: str = "AUTO_CLAMPED",
+    smart_contact_handles: bool = True,
+    bone_names: Optional[Iterable[str]] = None,
+) -> int:
+    """Apply interpolation & Bezier handle types to all transform F-curves without removing keys."""
+    if channelbag is None:
+        return 0
+    invalidate_bag_write_cache(channelbag)
+    interp = interpolation if interpolation in VALID_INTERPOLATIONS else "BEZIER"
+    ht = handle_type if handle_type in VALID_HANDLE_TYPES else "AUTO_CLAMPED"
+    filter_bones = set(bone_names) if bone_names is not None else None
+    updated = 0
+
+    for fc in channelbag.fcurves:
+        if _is_custom_prop_fcurve(fc):
+            continue
+        kps = fc.keyframe_points
+        n = len(kps)
+        if n == 0:
+            continue
+        bname, _suffix = extract_pose_bone_from_data_path(fc.data_path)
+        if filter_bones is not None and bname not in filter_bones:
+            continue
+
+        interp_arr = np.full(n, _interp_enum_value(interp), dtype=np.int32)
+        kps.foreach_set("interpolation", interp_arr)
+        if interp == "BEZIER":
+            if smart_contact_handles and n >= 2:
+                raw_coords = np.empty(2 * n, dtype=np.float32)
+                kps.foreach_get("co", raw_coords)
+                xs = raw_coords[0::2]
+                ys = raw_coords[1::2]
+                l_types, r_types = compute_smart_contact_handle_types(
+                    xs,
+                    ys,
+                    list(range(n)),
+                    base_handle_type=ht,
+                    smart_contact_handles=True,
+                    flat_eps=1e-4,
+                )
+                _apply_handles_fast(kps, n, l_types, r_types)
+            else:
+                _apply_uniform_handles_fast(kps, n, ht)
+        fc.update()
+        updated += 1
+
+    return updated
+
+
+def smooth_channelbag_fcurves(
+    channelbag,
+    exclude_bones: Optional[Iterable[str]] = None,
+    strength: float = 0.5,
+    iterations: int = 2,
+) -> int:
+    """Apply smooth 3-tap binomial filtering to F-curves (skipping locked foot bones & plateaus)."""
+    if channelbag is None or strength <= 1e-4 or iterations <= 0:
+        return 0
+    invalidate_bag_write_cache(channelbag)
+    excl = set(exclude_bones) if exclude_bones is not None else set()
+    w = max(0.0, min(1.0, float(strength)))
+    smoothed = 0
+
+    for fc in channelbag.fcurves:
+        if _is_custom_prop_fcurve(fc):
+            continue
+        bname, _suffix = extract_pose_bone_from_data_path(fc.data_path)
+        if bname in excl:
+            continue
+        kps = fc.keyframe_points
+        n = len(kps)
+        if n < 4:
+            continue
+        raw_coords = np.empty(2 * n, dtype=np.float32)
+        kps.foreach_get("co", raw_coords)
+        ys = raw_coords[1::2].astype(np.float64)
+        if float(np.max(ys) - np.min(ys)) <= 1e-6:
+            continue
+
+        cur = ys.copy()
+        for _ in range(int(iterations)):
+            nxt = cur.copy()
+            avg = 0.25 * cur[:-2] + 0.5 * cur[1:-1] + 0.25 * cur[2:]
+            nxt[1:-1] = cur[1:-1] * (1.0 - w) + avg * w
+            cur = nxt
+        raw_coords[1::2] = cur.astype(np.float32)
+        kps.foreach_set("co", raw_coords)
+        fc.update()
+        smoothed += 1
+
+    return smoothed
+
+
+def mirror_bone_name(name: str) -> str:
+    """Swap Left/Right naming tokens on a bone name (e.g. ``foot_ik.L`` <-> ``foot_ik.R``)."""
+    pairs = (
+        (".L", ".R"),
+        (".l", ".r"),
+        ("_L", "_R"),
+        ("_l", "_r"),
+        ("-L", "-R"),
+        ("-l", "-r"),
+        (".Left", ".Right"),
+        ("_Left", "_Right"),
+        ("Left", "Right"),
+    )
+    for a, b in pairs:
+        if name.endswith(a):
+            return name[: -len(a)] + b
+        if name.endswith(b):
+            return name[: -len(b)] + a
+    if name.startswith("L_"):
+        return "R_" + name[2:]
+    if name.startswith("R_"):
+        return "L_" + name[2:]
+    if name.startswith("Left"):
+        return "Right" + name[4:]
+    if name.startswith("Right"):
+        return "Left" + name[5:]
+    if "Left" in name:
+        return name.replace("Left", "Right", 1)
+    if "Right" in name:
+        return name.replace("Right", "Left", 1)
+    return name
+
+
+def mirror_channelbag_lr(channelbag) -> int:
+    """Mirror Left/Right pose bone animation curves cleanly in ``channelbag``.
+
+    Swaps paired L/R bone F-curve data paths and flips lateral X location & Y/Z rotation
+    signs on center/paired bones so a gait (like a Limp) mirrors cleanly.
+    Returns count of mirrored F-curves.
+    """
+    if channelbag is None:
+        return 0
+    invalidate_bag_write_cache(channelbag)
+
+    snap: list[tuple[str, int, str, np.ndarray, str, str]] = []
+    for fc in list(channelbag.fcurves):
+        kps = fc.keyframe_points
+        n = len(kps)
+        if n == 0:
+            continue
+        raw = np.empty(2 * n, dtype=np.float32)
+        kps.foreach_get("co", raw)
+        interp = kps[0].interpolation
+        ht = getattr(kps[0], "handle_left_type", "AUTO_CLAMPED")
+        bname, suffix = extract_pose_bone_from_data_path(fc.data_path)
+        if bname is None:
+            continue
+        mirrored_bname = mirror_bone_name(bname)
+        is_custom = suffix.startswith("[")
+        new_dp = pose_bone_data_path(mirrored_bname, suffix[1:] if suffix.startswith(".") else suffix)
+        if is_custom:
+            escaped = mirrored_bname.replace("\\", "\\\\").replace('"', '\\"')
+            new_dp = f'pose.bones["{escaped}"]{suffix}'
+
+        # Flip lateral X location, Euler Y/Z, Quaternion Y/Z signs for clean X-axis mirror
+        if not is_custom:
+            idx = int(fc.array_index)
+            if suffix == ".location" and idx == 0:
+                raw[1::2] = -raw[1::2]
+            elif suffix == ".rotation_euler" and idx in (1, 2):
+                raw[1::2] = -raw[1::2]
+            elif suffix == ".rotation_quaternion" and idx in (2, 3):
+                raw[1::2] = -raw[1::2]
+
+        snap.append((new_dp, int(fc.array_index), mirrored_bname, raw, interp, ht))
+        channelbag.fcurves.remove(fc)
+
+    for dp, idx, gname, raw, interp, ht in snap:
+        n = int(raw.size // 2)
+        fc = channelbag.fcurves.ensure(dp, index=idx, group_name=gname)
+        kps = fc.keyframe_points
+        if len(kps) != n:
+            kps.clear()
+            kps.add(n)
+        kps.foreach_set("co", raw)
+        interp_arr = np.full(n, _interp_enum_value(interp), dtype=np.int32)
+        kps.foreach_set("interpolation", interp_arr)
+        if interp == "BEZIER":
+            _apply_uniform_handles_fast(kps, n, ht)
+        fc.update()
+
+    return len(snap)
+
+
 def reduce_channelbag_keyframes(
     channelbag,
     bone_names: Optional[Iterable[str]] = None,
     pos_tol: float = 1e-4,
     rot_tol: float = 5e-4,
+    interpolation: Optional[str] = None,
+    handle_type: str = "AUTO_CLAMPED",
+    preserve_extrema: bool = False,
+    smart_contact_handles: bool = True,
 ) -> tuple[int, int]:
     """Simplify dense keyframes in ``channelbag`` using Rust/Python RDP vertical error tolerance.
 
@@ -1291,6 +1781,18 @@ def reduce_channelbag_keyframes(
     """
     if channelbag is None:
         return 0, 0
+
+    if interpolation is not None:
+        return clean_channelbag_keyframes(
+            channelbag,
+            bone_names=bone_names,
+            pos_tol=pos_tol,
+            rot_tol=rot_tol,
+            interpolation=interpolation,
+            handle_type=handle_type,
+            preserve_extrema=preserve_extrema,
+            smart_contact_handles=smart_contact_handles,
+        )
 
     invalidate_bag_write_cache(channelbag)
     from . import rust_backend
@@ -1340,14 +1842,18 @@ def reduce_channelbag_keyframes(
         kps.clear()
         kps.add(nk)
         kps.foreach_set("co", out_coords)
+        interp_arr = np.full(nk, _interp_enum_value(interp), dtype=np.int32)
+        kps.foreach_set("interpolation", interp_arr)
         if interp == "BEZIER":
-            for kp in kps:
-                kp.interpolation = "BEZIER"
-                kp.handle_left_type = "AUTO_CLAMPED"
-                kp.handle_right_type = "AUTO_CLAMPED"
-        else:
-            interp_arr = np.full(nk, _interp_enum_value(interp), dtype=np.int32)
-            kps.foreach_set("interpolation", interp_arr)
+            l_types, r_types = compute_smart_contact_handle_types(
+                xs,
+                ys,
+                kept,
+                base_handle_type=handle_type,
+                smart_contact_handles=smart_contact_handles,
+                flat_eps=max(1e-5, tol * 0.5),
+            )
+            _apply_handles_fast(kps, nk, l_types, r_types)
         fc.update()
         after_total += nk
 

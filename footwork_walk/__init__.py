@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import bpy
 
-from . import live_handlers, operators, properties, ui
+from . import live_handlers, operators, properties, ui, viewport_gizmos
 
 
 CLASSES = (
     *properties.CLASSES,
     *operators.CLASSES,
+    *viewport_gizmos.CLASSES,
     *ui.CLASSES,
 )
 

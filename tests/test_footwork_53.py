@@ -1920,6 +1920,186 @@ def test_u_path_utilities_and_json_presets():
     print("  PASS: Test U")
 
 
+def test_v_new_presets_and_live_rig_bone_controls():
+    print("[Test V] v2.2.0 Animation Presets & Real-Time Rig Bone Controls (0.0mm Slide)...")
+    scene = reset_scene()
+    scene.frame_end = 72
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm = bpy.context.active_object
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    setup = scene.footwork_state.setups[0]
+
+    # Auto-detect should populate upper-body & pole controls on Rigify Human
+    assert bpy.ops.footwork.auto_detect_rig() == {"FINISHED"}
+    assert setup.spine_bone != "" and setup.head_bone != ""
+    assert setup.shoulder_l_bone != "" and setup.arm_l_bone != ""
+
+    # Cycle through new v2.2.0 animation presets
+    for preset in ("BIPED_CATWALK", "BIPED_SWAGGER", "BIPED_ZOMBIE", "BIPED_SKIP", "BIPED_CROUCH_WALK", "BIPED_IDLE_BREATHE"):
+        setup.gait_preset = preset
+        assert bpy.ops.footwork.generate_procedural_cycle() == {"FINISHED"}
+
+    setup.gait_preset = "BIPED_HEROIC"
+    assert bpy.ops.footwork.generate_procedural_cycle() == {"FINISHED"}
+
+    # Apply live rig bone adjustments and verify 0.0mm foot slide preserved
+    setup.hip_bob_scale_live = 1.4
+    setup.hip_sway_scale_live = 1.3
+    setup.spine_pitch_offset_deg = 8.0
+    setup.head_yaw_offset_deg = 12.0
+    setup.head_stabilize = 0.6
+    setup.shoulder_shrug_deg = 5.0
+    setup.arm_swing_scale_live = 1.35
+    setup.breathing_amount = 0.5
+    setup.knee_out_offset = 0.08
+    setup.foot_roll_scale_live = 1.25
+    drift_v = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 72)[0]
+    assert drift_v < 0.0015, f"Live bone controls introduced stance drift: {drift_v*1000:.4f}mm"
+
+    assert bpy.ops.footwork.select_mapped_bones() == {"FINISHED"}
+    assert bpy.ops.footwork.reset_live_adjustments() == {"FINISHED"}
+    assert abs(setup.spine_pitch_offset_deg) < 1e-6 and abs(setup.arm_swing_scale_live - 1.0) < 1e-6
+    print(f"  RigifyLiveBoneDrift={drift_v*1000:.4f}mm")
+    print("  PASS: Test V")
+
+
+def test_w_clean_keyframes_handle_types_and_path_shapes():
+    print("[Test W] Clean Keyframes, Bezier Handle Types, Smart Contact Handles & Path Shapes...")
+    scene = reset_scene()
+    scene.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="BIPED") == {"FINISHED"}
+    arm = bpy.context.active_object
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    setup = scene.footwork_state.setups[0]
+
+    # Path shape presets
+    for sh in ("S_CURVE", "CIRCLE_LOOP", "FIGURE_8", "STAIRS_RAMP"):
+        assert bpy.ops.footwork.create_path_shape(shape=sh, scale=5.0) == {"FINISHED"}
+
+    # Clean Reduced Keyframes with AUTO_CLAMPED + Smart Contact Handles
+    setup.keyframe_mode = "CLEAN_REDUCED"
+    setup.keyframe_interpolation = "BEZIER"
+    setup.keyframe_handle_type = "AUTO_CLAMPED"
+    setup.smart_contact_handles = True
+    setup.keyframe_clean_tolerance = 0.003
+    assert bpy.ops.footwork.update_walk_path() == {"FINISHED"}
+
+    slot = compat.find_object_slot(setup.solved_action, arm)
+    bag = compat.get_channelbag(setup.solved_action, slot)
+    total_keys = sum(len(fc.keyframe_points) for fc in bag.fcurves)
+    dense_max = len(bag.fcurves) * 96
+    assert total_keys < dense_max * 0.75, f"Expected clean key reduction, got {total_keys}/{dense_max}"
+
+    # Verify Bezier + handle types applied
+    has_vector_contact = False
+    for fc in bag.fcurves:
+        for kp in fc.keyframe_points:
+            assert kp.interpolation == "BEZIER"
+            if kp.handle_left_type == "VECTOR" or kp.handle_right_type == "VECTOR":
+                has_vector_contact = True
+    assert has_vector_contact, "Expected Smart Contact Handles to apply VECTOR handles on flat stance plateaus"
+
+    # Apply handle types operator, smooth upper body, mirror L/R, and snapshot take
+    setup.keyframe_handle_type = "ALIGNED"
+    assert bpy.ops.footwork.set_handle_types() == {"FINISHED"}
+    assert bpy.ops.footwork.smooth_fcurves() == {"FINISHED"}
+    assert bpy.ops.footwork.mirror_walk_action() == {"FINISHED"}
+    n_acts_before = len(bpy.data.actions)
+    assert bpy.ops.footwork.snapshot_solved_action(clean_keys=True) == {"FINISHED"}
+    assert len(bpy.data.actions) == n_acts_before + 1
+    print(f"  CleanKeys={total_keys}/{dense_max} | SmartContactVector={has_vector_contact}")
+    print("  PASS: Test W")
+
+
+def test_x_jump_overlap_transitions_and_upper_body_overlays():
+    print("[Test X] v2.3.0 Jump Events, Secondary Spring Overlap, Transitions & Upper-Body Overlays...")
+    scene = reset_scene()
+    scene.frame_end = 96
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="RIGIFY_HUMAN") == {"FINISHED"}
+    arm = bpy.context.active_object
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    setup = scene.footwork_state.setups[0]
+
+    # 1. Add a JUMP event at 50% path factor
+    assert bpy.ops.footwork.add_path_event(event_type="JUMP", at_playhead=False) == {"FINISHED"}
+    ev = setup.path_events[-1]
+    ev.path_factor = 0.45
+    ev.jump_height = 0.65
+    ev.jump_distance = 1.4
+    ev.jump_anticipation_frames = 5
+    ev.jump_landing_frames = 7
+    ev.jump_tuck = 0.45
+    assert bpy.ops.footwork.update_walk_path() == {"FINISHED"}
+
+    # Verify jump lifts torso/feet significantly above baseline
+    _d_j, _c_j, _p_j, rp_j, _rr_j, fp_j = measure_evaluated_stance_drift(
+        scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96
+    )
+    max_foot_z = max(p.z for p in fp_j["foot_ik.L"])
+    assert max_foot_z > 0.50, f"Jump event did not lift feet along ballistic arc: max_z={max_foot_z:.3f}m"
+
+    # 2. Enable Secondary Overlap, Smart Transitions, and Upper-Body Overlay (non-jump walk check 0.0mm slide)
+    ev.enabled = False
+    setup.enable_secondary_overlap = True
+    setup.overlap_strength = 0.75
+    setup.overlap_damping = 0.42
+    setup.overlap_stiffness = 2.4
+    setup.overlap_delay_frames = 2.0
+    setup.enable_smart_transitions = True
+    setup.transition_start_frames = 14
+    setup.transition_stop_frames = 16
+    setup.pivot_turn_anticipation = 0.7
+    for ov_mode in ("CARRY_BOX", "CARRY_RIFLE", "HOLD_PHONE", "HANDS_POCKETS", "WAVE_GREET", "FLASHLIGHT"):
+        setup.upper_body_overlay = ov_mode
+        setup.upper_body_overlay_blend = 0.9
+        assert bpy.ops.footwork.update_walk_path() == {"FINISHED"}
+    drift_x = measure_evaluated_stance_drift(scene, arm, ["foot_ik.L", "foot_ik.R"], 1, 96)[0]
+    assert drift_x < 0.0015, f"Motion realism / upper-body overlay caused stance drift: {drift_x*1000:.4f}mm"
+    print(f"  JumpMaxFootZ={max_foot_z:.3f}m | RealismOverlayDrift={drift_x*1000:.4f}mm")
+    print("  PASS: Test X")
+
+
+def test_y_viewport_gizmos_heatmap_and_foot_trajectories():
+    print("[Test Y] v2.3.0 Path Event Gizmos, Speed/Slope/Curvature Heatmap & Foot-Arc Trajectories...")
+    from footwork_walk import viewport_gizmos
+
+    scene = reset_scene()
+    scene.frame_end = 72
+    assert bpy.ops.footwork.create_demo_rig(rig_kind="BIPED") == {"FINISHED"}
+    arm = bpy.context.active_object
+    assert bpy.ops.footwork.quick_walk_path() == {"FINISHED"}
+    setup = scene.footwork_state.setups[0]
+    assert bpy.ops.footwork.create_path_shape(shape="S_CURVE", scale=6.0) == {"FINISHED"}
+
+    # Place event operator (headless fallback)
+    assert bpy.ops.footwork.place_event_on_path(event_type="JUMP") == {"FINISHED"}
+    assert len(setup.path_events) == 1
+
+    # Heatmap modes
+    for mode in ("SPEED", "SLOPE", "CURVATURE"):
+        setup.path_heatmap_mode = mode
+        pts, cols = footwork_solver.get_overlay_heatmap(arm.name, mode=mode, path_obj=setup.path_object, fps=24.0)
+        assert len(pts) >= 16 and len(pts) == len(cols), f"Heatmap {mode} produced invalid samples"
+
+    # Foot trajectories & keyframe dots
+    setup.keyframe_mode = "CLEAN_REDUCED"
+    setup.show_foot_trajectories = True
+    assert bpy.ops.footwork.update_walk_path() == {"FINISHED"}
+    traj = footwork_solver.get_overlay_trajectories(arm.name)
+    assert len(traj) >= 2, f"Expected trajectory arcs for all feet, got {list(traj.keys())}"
+    for fn, td in traj.items():
+        assert len(td["points"]) == 72, f"Expected 72 trajectory points for {fn}"
+        assert len(td["key_frames"]) > 0, f"Expected keyframe dots for {fn}"
+
+    # Cached curve polyline projection
+    p_pts, p_cum, p_len = viewport_gizmos.get_curve_polyline_cached(setup.path_object)
+    assert p_len > 1.0 and len(p_pts) >= 16
+    fac = viewport_gizmos.project_point_to_polyline_factor(p_pts[len(p_pts) // 2], p_pts, p_cum)
+    assert 0.35 <= fac <= 0.65
+    print(f"  HeatmapPts={len(pts)} | TrajFeet={len(traj)} | GizmoMidFactor={fac:.3f}")
+    print("  PASS: Test Y")
+
+
 if __name__ == "__main__":
     test_lifecycle()
     test_a_static_biped_quick_walk()
@@ -1943,4 +2123,8 @@ if __name__ == "__main__":
     test_s_adaptive_slope_impact_weight_and_foot_collision_guard()
     test_t_realtime_adjustments_treadmill_and_new_presets()
     test_u_path_utilities_and_json_presets()
+    test_v_new_presets_and_live_rig_bone_controls()
+    test_w_clean_keyframes_handle_types_and_path_shapes()
+    test_x_jump_overlap_transitions_and_upper_body_overlays()
+    test_y_viewport_gizmos_heatmap_and_foot_trajectories()
     print("\nALL FOOTWORK BLENDER 5.3.1 TESTS PASSED SUCCESSFULLY!")

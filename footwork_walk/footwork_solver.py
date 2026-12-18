@@ -74,6 +74,8 @@ _SOLVE_LAYOUT_CACHE: dict[int, tuple] = {}
 _MOD_GAIT_CACHE: dict[tuple, int] = {}
 _OVERLAY_CACHE: dict[str, list[dict]] = {}
 _MARKER_CACHE: dict[str, list[dict]] = {}
+_HEATMAP_CACHE: dict[str, dict] = {}
+_TRAJ_CACHE: dict[str, dict] = {}
 _OVERLAY_REV: dict[str, int] = {}
 _DIST_CACHE: dict[str, tuple[list[int], list[float], float]] = {}
 _GAIT_KEY_SEQ: int = 0
@@ -101,6 +103,8 @@ def clear_runtime_caches() -> None:
     _MOD_GAIT_CACHE.clear()
     _OVERLAY_CACHE.clear()
     _MARKER_CACHE.clear()
+    _HEATMAP_CACHE.clear()
+    _TRAJ_CACHE.clear()
     _OVERLAY_REV.clear()
     _DIST_CACHE.clear()
     compat.invalidate_bag_write_cache()
@@ -134,6 +138,8 @@ def invalidate_rig_cache(arm_name: Optional[str] = None) -> None:
         _SPACE_CACHE.pop(sk, None)
     for tk in [k for k in _SYNTH_TOPO_CACHE if k and k[0] == arm_name]:
         _SYNTH_TOPO_CACHE.pop(tk, None)
+    _HEATMAP_CACHE.pop(arm_name, None)
+    _TRAJ_CACHE.pop(arm_name, None)
     _bump_overlay_rev(arm_name)
     rig_analyzer.clear_caches()
     try:
@@ -179,6 +185,156 @@ def get_overlay_footsteps(arm_name: str) -> list[dict]:
 
 def get_overlay_markers(arm_name: str) -> list[dict]:
     return _MARKER_CACHE.get(arm_name, [])
+
+
+def get_overlay_trajectories(arm_name: str) -> dict:
+    return _TRAJ_CACHE.get(arm_name, {})
+
+
+def clear_rig_overlays(arm_name: str) -> None:
+    _OVERLAY_CACHE.pop(arm_name, None)
+    _MARKER_CACHE.pop(arm_name, None)
+    _HEATMAP_CACHE.pop(arm_name, None)
+    _TRAJ_CACHE.pop(arm_name, None)
+    _bump_overlay_rev(arm_name)
+
+
+def _build_heatmap_cache_entry(
+    path_obj: bpy.types.Object,
+    dists: Sequence[float],
+    path_len: float,
+    fps: float,
+    n_samples: int = 128,
+) -> Optional[dict]:
+    """Sample curve geometry + local speed/slope/curvature for instant GPU heatmap display."""
+    if path_obj is None or path_obj.type != "CURVE":
+        return None
+    try:
+        sampler = CurveArcLengthSampler(path_obj, samples_per_segment=24)
+    except Exception:
+        return None
+    total_len = max(1e-5, float(sampler.total_length))
+    m = max(16, int(n_samples))
+    n_d = len(dists)
+    frame_speeds: list[float] = []
+    if n_d >= 2:
+        f_fps = max(1.0, float(fps))
+        for i in range(n_d):
+            if i == 0:
+                v = abs(float(dists[1]) - float(dists[0])) * f_fps
+            elif i == n_d - 1:
+                v = abs(float(dists[n_d - 1]) - float(dists[n_d - 2])) * f_fps
+            else:
+                v = abs(float(dists[i + 1]) - float(dists[i - 1])) * 0.5 * f_fps
+            frame_speeds.append(v)
+
+    pts: list[tuple[float, float, float]] = []
+    speeds: list[float] = []
+    slopes: list[float] = []
+    curvs: list[float] = []
+    d_cursor = 0
+    for k in range(m):
+        u = float(k) / float(m - 1)
+        s = u * total_len
+        smp = sampler.sample(s)
+        p = smp.position
+        pts.append((float(p.x), float(p.y), float(p.z) + 0.035))
+        slopes.append(float(smp.tangent.z))
+        curvs.append(float(smp.curvature))
+        if frame_speeds:
+            while d_cursor + 1 < n_d and float(dists[d_cursor + 1]) < s:
+                d_cursor += 1
+            speeds.append(float(frame_speeds[min(d_cursor, n_d - 1)]))
+        else:
+            speeds.append(1.0)
+    return {
+        "points": pts,
+        "speeds": speeds,
+        "slopes": slopes,
+        "curvatures": curvs,
+        "path_len": total_len,
+    }
+
+
+def get_overlay_heatmap(
+    arm_name: str,
+    mode: str = "SPEED",
+    path_obj: Optional[bpy.types.Object] = None,
+    fps: float = 24.0,
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float, float]]]:
+    """Return colored heatmap polyline ``(points, colors)`` for ``SPEED``, ``SLOPE``, or ``CURVATURE``."""
+    entry = _HEATMAP_CACHE.get(arm_name)
+    if entry is None and path_obj is not None:
+        d_entry = _DIST_CACHE.get(arm_name)
+        dists = d_entry[1] if d_entry is not None else []
+        p_len = d_entry[2] if d_entry is not None else 1.0
+        entry = _build_heatmap_cache_entry(path_obj, dists, p_len, fps)
+        if entry is not None:
+            _HEATMAP_CACHE[arm_name] = entry
+    if entry is None:
+        return [], []
+    return motion_plan.compute_path_heatmap_samples(
+        entry["points"],
+        entry["speeds"],
+        entry["slopes"],
+        entry["curvatures"],
+        mode=mode,
+    )
+
+
+def _populate_heatmap_and_traj_caches(
+    arm_obj: bpy.types.Object,
+    path_obj: bpy.types.Object,
+    setup,
+    analysis: SourceCycleAnalysis,
+    solved_bag,
+    frames_list: Sequence[int],
+    dists: Sequence[float],
+    path_len: float,
+    fps: float,
+    foot_world_pts: Optional[dict[str, list[tuple[float, float, float]]]] = None,
+) -> None:
+    """Populate cached GPU heatmap and foot-arc trajectory datasets with zero playback cost."""
+    arm_name = arm_obj.name
+    if str(getattr(setup, "path_heatmap_mode", "OFF")) != "OFF":
+        entry = _build_heatmap_cache_entry(path_obj, dists, path_len, fps)
+        if entry is not None:
+            _HEATMAP_CACHE[arm_name] = entry
+    else:
+        _HEATMAP_CACHE.pop(arm_name, None)
+
+    if bool(getattr(setup, "show_foot_trajectories", False)) and foot_world_pts:
+        traj_dict: dict[str, dict] = {}
+        f_list = [int(f) for f in frames_list]
+        for fn in analysis.foot_names:
+            pts = foot_world_pts.get(fn)
+            if not pts:
+                continue
+            key_frames: set[int] = set()
+            vector_frames: set[int] = set()
+            if solved_bag is not None:
+                dp_loc = compat.pose_bone_data_path(fn, "location")
+                for axis_i in (2, 0, 1):
+                    fc = solved_bag.fcurves.find(dp_loc, index=axis_i)
+                    if fc is None or len(fc.keyframe_points) == 0:
+                        continue
+                    for kp in fc.keyframe_points:
+                        fi = int(round(float(kp.co[0])))
+                        key_frames.add(fi)
+                        if kp.handle_left_type == "VECTOR" or kp.handle_right_type == "VECTOR":
+                            vector_frames.add(fi)
+                    if key_frames:
+                        break
+            traj_dict[fn] = {
+                "points": pts,
+                "side": rig_analyzer.detect_bone_side(fn) or "",
+                "frames": f_list,
+                "key_frames": key_frames,
+                "vector_frames": vector_frames,
+            }
+        _TRAJ_CACHE[arm_name] = traj_dict
+    else:
+        _TRAJ_CACHE.pop(arm_name, None)
 
 
 def get_playhead_path_factor(arm_name: str, frame: int) -> float:
@@ -1920,25 +2076,39 @@ def _apply_live_post_adjustments_rust(
     setup,
     frames_np: np.ndarray,
     fps: float,
+    jump_profile: Optional[dict] = None,
 ) -> None:
-    """Apply zero-slide live post-adjustments (foot Z, hip height, organic noise, treadmill)."""
+    """Apply zero-slide live post-adjustments (foot Z, hip height, organic noise, treadmill, jump arcs)."""
     foot_z_off = float(getattr(setup, "foot_z_offset", 0.0))
     hip_h_off = float(getattr(setup, "hip_height_offset", 0.0))
     org_noise = max(0.0, float(getattr(setup, "organic_noise", 0.0)))
     org_seed = int(getattr(setup, "organic_seed", 42))
     treadmill = bool(getattr(setup, "treadmill_preview", False))
+    has_jump = bool(jump_profile and jump_profile.get("events_resolved"))
 
     if (
         abs(foot_z_off) < 1e-6
         and abs(hip_h_off) < 1e-6
         and org_noise < 1e-6
         and not treadmill
+        and not has_jump
     ):
         return
 
     n_f = len(frames_np)
     if n_f == 0:
         return
+
+    j_pelvis_dz = (
+        np.asarray(jump_profile["pelvis_dz"], dtype=np.float64)
+        if has_jump
+        else np.zeros(n_f, dtype=np.float64)
+    )
+    j_foot_dz = (
+        np.asarray(jump_profile["foot_dz"], dtype=np.float64)
+        if has_jump
+        else np.zeros(n_f, dtype=np.float64)
+    )
 
     # Deterministic smooth multi-octave organic motion (no RNG state side effects)
     noise_z = np.zeros(n_f, dtype=np.float64)
@@ -1987,14 +2157,22 @@ def _apply_live_post_adjustments_rust(
         root_travel_w = (loc0 - loc0[0:1]) @ r_root_parent.T
         root_travel_w[:, 2] = 0.0
 
-    # Decide where hip_height_offset & organic_noise live:
-    # - If pelvis is an unsolved channel (Rigify torso): apply directly to torso (zero foot impact!)
-    # - Otherwise: apply to root (and counter-offset FOLLOWS_ROOT feet so feet stay 100% locked!)
+    # Decide where hip_height_offset, organic_noise, and jump crouch/arc live:
+    # - If pelvis is an unsolved channel (Rigify torso): root gets j_foot_dz (0 during crouch/landing -> 0mm slide!)
+    #   and torso gets hip_h_off + noise_z + (j_pelvis_dz - j_foot_dz).
+    # - Otherwise: root gets hip_h_off + noise_z + j_pelvis_dz, and FOLLOWS_ROOT feet get counter-offset
+    #   -(hip_h_off + noise_z + j_pelvis_dz) + j_foot_dz so planted feet stay 100% locked!
     hip_on_root = pelvis_unsolved_rows is None
-    root_extra_z = (hip_h_off + noise_z) if hip_on_root else np.zeros(n_f, dtype=np.float64)
+    root_extra_z = (
+        (hip_h_off + noise_z + j_pelvis_dz)
+        if hip_on_root
+        else j_foot_dz
+    )
 
     # 1. Apply pelvis_unsolved_rows offset directly (Rigify torso)
-    if pelvis_unsolved_rows is not None and (abs(hip_h_off) >= 1e-6 or org_noise >= 1e-6):
+    if pelvis_unsolved_rows is not None and (
+        abs(hip_h_off) >= 1e-6 or org_noise >= 1e-6 or has_jump
+    ):
         pb_pel = arm_obj.pose.bones.get(pelvis_name)
         if pb_pel is not None:
             m_pel_l = np.array(pb_pel.bone.matrix_local, dtype=np.float64)[:3, :3]
@@ -2002,16 +2180,15 @@ def _apply_live_post_adjustments_rust(
                 m_pel_inv = np.linalg.inv(m_pel_l)
             except np.linalg.LinAlgError:
                 m_pel_inv = np.eye(3, dtype=np.float64)
-            # In armature/root-aligned space, +Z is up, +X is lateral
             d_arm = np.zeros((n_f, 3), dtype=np.float64)
             d_arm[:, 0] = noise_x
-            d_arm[:, 2] = hip_h_off + noise_z
+            d_arm[:, 2] = hip_h_off + noise_z + (j_pelvis_dz - j_foot_dz)
             d_loc = d_arm @ m_pel_inv.T
             for k, row in enumerate(pelvis_unsolved_rows):
                 if out_active[row]:
                     out_coords[row, 1::2] += d_loc[:, k].astype(np.float32)
 
-    # 2. Apply root delta (foot_z_off + optional hip/noise + treadmill XY pin)
+    # 2. Apply root delta (foot_z_off + root_extra_z + optional noise + treadmill XY pin)
     root_d_w = np.zeros((n_f, 3), dtype=np.float64)
     if treadmill:
         root_d_w[:, 0] -= root_travel_w[:, 0]
@@ -2029,19 +2206,15 @@ def _apply_live_post_adjustments_rust(
             out_w[0, :, :3, 3] += root_d_w
 
     # 3. Apply bone-specific deltas for feet and siblings
-    # Precompute root local up-vector per frame if we need to counter-offset FOLLOWS_ROOT feet
     root_up_local: Optional[np.ndarray] = None
-    need_counter_root_z = hip_on_root and (
-        abs(hip_h_off) >= 1e-6 or org_noise >= 1e-6
-    )
+    foot_rel_counter_z = j_foot_dz - root_extra_z
+    need_counter_root_z = bool(np.max(np.abs(foot_rel_counter_z)) >= 1e-7)
     if need_counter_root_z and int(bone_rot_modes[0]) == 6:
         q_root = np.stack(
             [out_coords[base0 + 3 + k, 1::2].astype(np.float64) for k in range(4)],
             axis=1,
         )
-        # World +Z expressed in root basis space: R_root_basis^T @ R_root_parent^T @ [0, 0, 1]
         up_in_root_parent = r_root_parent_inv @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        # Rotate up_in_root_parent by q_root^-1 (for upright rigs up_in_root_parent is ~[0,0,1])
         if abs(up_in_root_parent[2] - 1.0) < 1e-3:
             root_up_local = _quat_to_up_col_np(q_root)
         else:
@@ -2064,9 +2237,9 @@ def _apply_live_post_adjustments_rust(
                 d_w[:, 0] -= root_travel_w[:, 0]
                 d_w[:, 1] -= root_travel_w[:, 1]
             if is_foot:
-                d_w[:, 2] += foot_z_off
+                d_w[:, 2] += foot_z_off + j_foot_dz
             else:
-                d_w[:, 2] += foot_z_off + hip_h_off + noise_z
+                d_w[:, 2] += foot_z_off + hip_h_off + noise_z + j_pelvis_dz
                 if org_noise >= 1e-6:
                     d_w[:, 0] += noise_x
             if float(np.max(np.abs(d_w))) >= 1e-7:
@@ -2079,7 +2252,7 @@ def _apply_live_post_adjustments_rust(
 
         elif mode == 1:  # FOLLOWS_ROOT (inherits root's treadmill + foot_z_off + root_extra_z)
             if is_foot and need_counter_root_z:
-                # Counter-shift foot local Z so planted feet stay 100% locked on ground
+                # Counter-shift foot local Z so planted feet stay 100% locked while airborne feet track j_foot_dz
                 p_off_rot = bone_parent_offsets[b_i, :3, :3]
                 try:
                     p_off_inv = np.linalg.inv(p_off_rot)
@@ -2090,12 +2263,12 @@ def _apply_live_post_adjustments_rust(
                 else:
                     up_in_rp = r_root_parent_inv @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
                     up_b = np.broadcast_to(p_off_inv @ up_in_rp, (n_f, 3)).copy()
-                d_loc_b = (-root_extra_z)[:, None] * up_b
+                d_loc_b = foot_rel_counter_z[:, None] * up_b
                 for k in range(3):
                     out_coords[base_b + k, 1::2] += d_loc_b[:, k].astype(np.float32)
                     out_active[base_b + k] = 1
                 if out_w is not None:
-                    out_w[b_i, :, 2, 3] += foot_z_off
+                    out_w[b_i, :, 2, 3] += foot_z_off + j_foot_dz
                     if treadmill:
                         out_w[b_i, :, 0, 3] -= root_travel_w[:, 0]
                         out_w[b_i, :, 1, 3] -= root_travel_w[:, 1]
@@ -2103,14 +2276,22 @@ def _apply_live_post_adjustments_rust(
                 if treadmill:
                     out_w[b_i, :, 0, 3] -= root_travel_w[:, 0]
                     out_w[b_i, :, 1, 3] -= root_travel_w[:, 1]
-                out_w[b_i, :, 2, 3] += foot_z_off if is_foot else (foot_z_off + hip_h_off + noise_z)
+                out_w[b_i, :, 2, 3] += (
+                    (foot_z_off + j_foot_dz)
+                    if is_foot
+                    else (foot_z_off + hip_h_off + noise_z + j_pelvis_dz)
+                )
         else:
             # COMPLEX_DEPSGRAPH (handled via out_w)
             if out_w is not None:
                 if treadmill:
                     out_w[b_i, :, 0, 3] -= root_travel_w[:, 0]
                     out_w[b_i, :, 1, 3] -= root_travel_w[:, 1]
-                out_w[b_i, :, 2, 3] += foot_z_off if is_foot else (foot_z_off + hip_h_off + noise_z)
+                out_w[b_i, :, 2, 3] += (
+                    (foot_z_off + j_foot_dz)
+                    if is_foot
+                    else (foot_z_off + hip_h_off + noise_z + j_pelvis_dz)
+                )
 
 
 def _solve_walk_on_path_rust(
@@ -2498,10 +2679,12 @@ def _solve_walk_on_path_rust(
         dtype=np.float64,
     )
     prevent_coll = 1 if getattr(setup, "prevent_foot_collision", True) else 0
+    show_traj = bool(getattr(setup, "show_foot_trajectories", False))
     need_dg_bake = exact_depsgraph_bake or any(
         analysis.space_info[b].mode == "COMPLEX_DEPSGRAPH" for b in all_tracked
     )
-    need_dg_flag = 1 if need_dg_bake else 0
+    need_world_mats = need_dg_bake or show_traj
+    need_dg_flag = 1 if need_world_mats else 0
     i32_params = np.array(
         [
             1 if setup.stop_at_end else 0,
@@ -2565,15 +2748,24 @@ def _solve_walk_on_path_rust(
         n_out_channels=len(channel_specs),
         max_footsteps_cap=max_footsteps_cap,
         max_markers_cap=max_markers_cap,
-        need_world_matrices=need_dg_bake,
+        need_world_matrices=need_world_mats,
     )
     if res is None:
         raise RuntimeError("Rust walk solver returned failure.")
 
+    path_len_rust = float(res["path_len"])
+    out_dist_list = res["out_dist"].tolist()
+    jump_evs_rust = motion_plan.collect_jump_events(setup, path_len_rust)
+    jump_prof_rust = (
+        motion_plan.compute_jump_profile(out_dist_list, path_len_rust, jump_evs_rust, fps=fps)
+        if jump_evs_rust
+        else None
+    )
+
     _apply_live_post_adjustments_rust(
         out_coords=res["out_coords"],
         out_active=res["out_active"],
-        out_w=res["out_w_solved"] if need_dg_bake else None,
+        out_w=res["out_w_solved"] if need_world_mats else None,
         chan_idx_map=chan_idx_map,
         bone_space_modes=bone_space_modes,
         bone_parent_offsets=bone_parent_offsets,
@@ -2587,6 +2779,7 @@ def _solve_walk_on_path_rust(
         setup=setup,
         frames_np=frames_np,
         fps=fps,
+        jump_profile=jump_prof_rust,
     )
 
     solved_name = (
@@ -2603,6 +2796,14 @@ def _solve_walk_on_path_rust(
     )
     setup.solved_action = solved_action
 
+    kf_mode = str(getattr(setup, "keyframe_mode", "DENSE_LIVE"))
+    eff_interp = (
+        "LINEAR"
+        if kf_mode == "DENSE_LIVE"
+        else str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+    )
+    eff_handle = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+
     if not need_dg_bake:
         compat.batch_write_fcurves_f32(
             solved_bag,
@@ -2610,7 +2811,8 @@ def _solve_walk_on_path_rust(
             res["out_coords"],
             res["out_active"],
             n_frames,
-            interpolation="LINEAR",
+            interpolation=eff_interp,
+            handle_type=eff_handle,
             clear_inactive=True,
         )
     else:
@@ -2620,7 +2822,8 @@ def _solve_walk_on_path_rust(
             res["out_coords"],
             res["out_active"],
             n_frames,
-            interpolation="LINEAR",
+            interpolation=eff_interp,
+            handle_type=eff_handle,
             clear_inactive=False,
         )
         out_w = res["out_w_solved"]
@@ -2676,8 +2879,41 @@ def _solve_walk_on_path_rust(
 
         for bn in all_tracked:
             compat.decompose_and_write_bone_matrices(
-                solved_bag, pbs[bn], frames_list, basis_per_bone[bn], interpolation="LINEAR"
+                solved_bag,
+                pbs[bn],
+                frames_list,
+                basis_per_bone[bn],
+                interpolation=eff_interp,
+                handle_type=eff_handle,
             )
+
+    headings_rust: Optional[list[float]] = None
+    if bool(getattr(setup, "enable_secondary_overlap", False)) or bool(
+        getattr(setup, "enable_smart_transitions", False)
+    ):
+        try:
+            smp_h = CurveArcLengthSampler(path_obj, samples_per_segment=24)
+            headings_rust = []
+            for d_val in out_dist_list:
+                t_v = smp_h.sample(float(d_val)).tangent
+                headings_rust.append(math.atan2(float(t_v.y), float(t_v.x)))
+        except Exception:
+            headings_rust = [0.0] * n_frames
+
+    _apply_live_rig_bone_controls_bag(
+        arm_obj,
+        solved_bag,
+        setup,
+        analysis,
+        frames_list,
+        fps,
+        interpolation=eff_interp,
+        handle_type=eff_handle,
+        dists=out_dist_list,
+        headings=headings_rust,
+        jump_profile=jump_prof_rust,
+    )
+    _finalize_solved_keyframes(solved_bag, setup)
 
     _apply_solved_action_binding(arm_obj, setup, solved_action, solved_slot, f_start, f_end)
     solved_action.update_tag()
@@ -2715,11 +2951,54 @@ def _solve_walk_on_path_rust(
                 "fwd": Vector((float(mk.fwd[0]), float(mk.fwd[1]), 0.0)),
             }
         )
+    if jump_evs_rust:
+        try:
+            smp_j = CurveArcLengthSampler(path_obj, samples_per_segment=24)
+            for jev in jump_evs_rust:
+                d_s = float(jev["distance"])
+                d_e = min(path_len_rust, d_s + float(jev["span"]))
+                s0 = smp_j.sample(d_s)
+                s1 = smp_j.sample(d_e)
+                markers_3d.append(
+                    {
+                        "type": "JUMP",
+                        "pos": s0.position.copy(),
+                        "pos_end": s1.position.copy(),
+                        "fwd": s0.tangent.copy(),
+                        "height": float(jev["height"]),
+                    }
+                )
+        except Exception:
+            pass
 
     _OVERLAY_CACHE[arm_obj.name] = footsteps_overlay
     _MARKER_CACHE[arm_obj.name] = markers_3d
+    _DIST_CACHE[arm_obj.name] = (frames_list, out_dist_list, path_len_rust)
+
+    foot_world_pts_rust: Optional[dict[str, list[tuple[float, float, float]]]] = None
+    if show_traj and res.get("out_w_solved") is not None:
+        ow = res["out_w_solved"]
+        foot_world_pts_rust = {}
+        for fn in analysis.foot_names:
+            if fn in all_tracked:
+                bi = all_tracked.index(fn)
+                foot_world_pts_rust[fn] = [
+                    (float(ow[bi, fi, 0, 3]), float(ow[bi, fi, 1, 3]), float(ow[bi, fi, 2, 3]))
+                    for fi in range(n_frames)
+                ]
+    _populate_heatmap_and_traj_caches(
+        arm_obj,
+        path_obj,
+        setup,
+        analysis,
+        solved_bag,
+        frames_list,
+        out_dist_list,
+        path_len_rust,
+        fps,
+        foot_world_pts=foot_world_pts_rust,
+    )
     _bump_overlay_rev(arm_obj.name)
-    _DIST_CACHE[arm_obj.name] = (frames_list, res["out_dist"].tolist(), float(res["path_len"]))
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     path_len = float(res["path_len"])
@@ -3339,6 +3618,26 @@ def _solve_walk_on_path_python(
                 for sname in analysis.sibling_names:
                     w_solved[sname][idx_f].translation.z -= dip
 
+    # Jump / Gap / Drop ballistic arc + zero-slide crouch/landing compression (Python fallback)
+    jump_evs_py = motion_plan.collect_jump_events(setup, path_len)
+    jump_prof_py = (
+        motion_plan.compute_jump_profile(dist, path_len, jump_evs_py, fps=fps)
+        if jump_evs_py
+        else None
+    )
+    if jump_prof_py and jump_prof_py.get("events_resolved"):
+        jp_pel = jump_prof_py["pelvis_dz"]
+        jp_ft = jump_prof_py["foot_dz"]
+        for i in range(n_frames):
+            dpel = float(jp_pel[i])
+            dft = float(jp_ft[i])
+            if abs(dpel) > 1e-6 or abs(dft) > 1e-6:
+                for bn in all_tracked:
+                    if bn in foot_set:
+                        w_solved[bn][i].translation.z += dft
+                    else:
+                        w_solved[bn][i].translation.z += dpel
+
     # Live post-adjustments (foot Z, hip height, organic noise, treadmill preview)
     foot_z_off = float(getattr(setup, "foot_z_offset", 0.0))
     hip_h_off = float(getattr(setup, "hip_height_offset", 0.0))
@@ -3540,6 +3839,14 @@ def _solve_walk_on_path_python(
     elif look_turns and max(abs(y) for y in head_look_yaws) > 1e-3:
         _apply_head_turn_anticipation(arm_obj, solved_bag, solved_set, frames, head_look_yaws)
 
+    kf_mode = str(getattr(setup, "keyframe_mode", "DENSE_LIVE"))
+    eff_interp = (
+        "LINEAR"
+        if kf_mode == "DENSE_LIVE"
+        else str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+    )
+    eff_handle = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+
     for bname in all_tracked:
         pb = arm_obj.pose.bones[bname]
         compat.decompose_and_write_bone_matrices(
@@ -3547,8 +3854,33 @@ def _solve_walk_on_path_python(
             pb,
             frames,
             basis_per_bone[bname],
-            interpolation="LINEAR",
+            interpolation=eff_interp,
+            handle_type=eff_handle,
         )
+
+    headings_py: Optional[list[float]] = None
+    if bool(getattr(setup, "enable_secondary_overlap", False)) or bool(
+        getattr(setup, "enable_smart_transitions", False)
+    ):
+        headings_py = [
+            math.atan2(float(sampler.sample(d).tangent.y), float(sampler.sample(d).tangent.x))
+            for d in dist
+        ]
+
+    _apply_live_rig_bone_controls_bag(
+        arm_obj,
+        solved_bag,
+        setup,
+        analysis,
+        frames,
+        fps,
+        interpolation=eff_interp,
+        handle_type=eff_handle,
+        dists=dist,
+        headings=headings_py,
+        jump_profile=jump_prof_py,
+    )
+    _finalize_solved_keyframes(solved_bag, setup)
 
     _apply_solved_action_binding(arm_obj, setup, solved_action, solved_slot, f_start, f_end)
     solved_action.update_tag()
@@ -3560,13 +3892,17 @@ def _solve_walk_on_path_python(
     markers_3d: list[dict] = []
     for m in plan.markers:
         gz_m, _gn_m, p_m, t_m = _path_ground(m["distance"], 0)
-        markers_3d.append(
-            {
-                "type": m["type"],
-                "pos": Vector((p_m.x, p_m.y, gz_m)),
-                "fwd": t_m,
-            }
-        )
+        mk_item: dict = {
+            "type": m["type"],
+            "pos": Vector((p_m.x, p_m.y, gz_m)),
+            "fwd": t_m,
+        }
+        if m["type"] == "JUMP":
+            d_end_j = min(path_len, float(m["distance"]) + float(m.get("jump_distance", 1.2)))
+            gz_e, _gn_e, p_e, _t_e = _path_ground(d_end_j, 0)
+            mk_item["pos_end"] = Vector((p_e.x, p_e.y, gz_e))
+            mk_item["height"] = float(m.get("jump_height", 0.55))
+        markers_3d.append(mk_item)
     for c in plan.corners:
         gz_m, _gn_m, p_m, t_m = _path_ground(c.distance, 0)
         markers_3d.append(
@@ -3577,6 +3913,32 @@ def _solve_walk_on_path_python(
             }
         )
     _MARKER_CACHE[arm_obj.name] = markers_3d
+
+    foot_world_pts_py: Optional[dict[str, list[tuple[float, float, float]]]] = None
+    if bool(getattr(setup, "show_foot_trajectories", False)):
+        foot_world_pts_py = {
+            fn: [
+                (
+                    float(w_solved[fn][i].translation.x),
+                    float(w_solved[fn][i].translation.y),
+                    float(w_solved[fn][i].translation.z),
+                )
+                for i in range(n_frames)
+            ]
+            for fn in analysis.foot_names
+        }
+    _populate_heatmap_and_traj_caches(
+        arm_obj,
+        path_obj,
+        setup,
+        analysis,
+        solved_bag,
+        frames,
+        dist,
+        path_len,
+        fps,
+        foot_world_pts=foot_world_pts_py,
+    )
     _bump_overlay_rev(arm_obj.name)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3902,3 +4264,1153 @@ def _apply_head_turn_anticipation(
             group_name=head_pb.name,
             interpolation="LINEAR",
         )
+
+
+# ---------------------------------------------------------------------------
+# v2.2.0 Live Rig Bone Controls & Clean Keyframe Finalization
+# ---------------------------------------------------------------------------
+
+_RIG_CTRL_CACHE: dict[tuple[str, int], dict] = {}
+
+
+def _resolve_live_control_bones(
+    arm_obj: bpy.types.Object,
+    setup,
+    pelvis_name: str,
+) -> dict[str, str]:
+    """Resolve explicit setup bone slots with cached auto-detection fallback."""
+    pbs = arm_obj.pose.bones
+    cache_key = (arm_obj.name, len(pbs))
+    det = _RIG_CTRL_CACHE.get(cache_key)
+    if det is None:
+        det = rig_analyzer.auto_detect_rig_controls(arm_obj)
+        if len(_RIG_CTRL_CACHE) > 64:
+            _RIG_CTRL_CACHE.clear()
+        _RIG_CTRL_CACHE[cache_key] = det
+
+    def _pick(setup_attr: str, det_key: str) -> str:
+        val = str(getattr(setup, setup_attr, "") or "").strip()
+        if val and val in pbs:
+            return val
+        fallback = str(det.get(det_key, "") or "").strip()
+        return fallback if (fallback and fallback in pbs) else ""
+
+    pel = pelvis_name if (pelvis_name and pelvis_name in pbs) else _pick("pelvis_bone", "pelvis")
+    return {
+        "pelvis": pel,
+        "spine": _pick("spine_bone", "spine"),
+        "neck": _pick("neck_bone", "neck"),
+        "head": _pick("head_bone", "head"),
+        "shoulder_l": _pick("shoulder_l_bone", "shoulder_l"),
+        "shoulder_r": _pick("shoulder_r_bone", "shoulder_r"),
+        "arm_l": _pick("arm_l_bone", "arm_l"),
+        "arm_r": _pick("arm_r_bone", "arm_r"),
+        "pole_l": _pick("pole_l_bone", "pole_l"),
+        "pole_r": _pick("pole_r_bone", "pole_r"),
+    }
+
+
+def _has_active_live_bone_controls(setup, jump_profile: Optional[dict] = None) -> bool:
+    """Fast check returning False when all live rig-bone & motion realism controls are neutral."""
+    return (
+        abs(float(getattr(setup, "hip_bob_scale_live", 1.0)) - 1.0) > 1e-4
+        or abs(float(getattr(setup, "hip_sway_scale_live", 1.0)) - 1.0) > 1e-4
+        or abs(float(getattr(setup, "spine_pitch_offset_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "spine_roll_offset_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "spine_yaw_offset_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "head_pitch_offset_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "head_yaw_offset_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "head_tilt_offset_deg", 0.0))) > 1e-4
+        or float(getattr(setup, "head_stabilize", 0.0)) > 1e-4
+        or abs(float(getattr(setup, "shoulder_shrug_deg", 0.0))) > 1e-4
+        or abs(float(getattr(setup, "arm_swing_scale_live", 1.0)) - 1.0) > 1e-4
+        or abs(float(getattr(setup, "wrist_relax_deg", 0.0))) > 1e-4
+        or float(getattr(setup, "breathing_amount", 0.0)) > 1e-4
+        or abs(float(getattr(setup, "knee_out_offset", 0.0))) > 1e-5
+        or abs(float(getattr(setup, "foot_roll_scale_live", 1.0)) - 1.0) > 1e-4
+        or abs(float(getattr(setup, "foot_pitch_offset_deg", 0.0))) > 1e-4
+        or bool(jump_profile and jump_profile.get("events_resolved"))
+        or (
+            bool(getattr(setup, "enable_secondary_overlap", False))
+            and float(getattr(setup, "overlap_strength", 0.0)) > 1e-4
+        )
+        or bool(getattr(setup, "enable_smart_transitions", False))
+        or (
+            str(getattr(setup, "upper_body_overlay", "NONE")) != "NONE"
+            and float(getattr(setup, "upper_body_overlay_blend", 0.0)) > 1e-4
+        )
+    )
+
+
+def _read_fc_samples_np(
+    solved_bag,
+    dp: str,
+    idx: int,
+    frames: Sequence[int],
+    default_val: float,
+) -> tuple[np.ndarray, bool]:
+    """Read F-curve values across ``frames`` into float64 numpy array; returns (vals, existed)."""
+    n = len(frames)
+    fc = solved_bag.fcurves.find(dp, index=idx)
+    if fc is None or len(fc.keyframe_points) == 0:
+        return np.full(n, default_val, dtype=np.float64), False
+    kps = fc.keyframe_points
+    if (
+        len(kps) == n
+        and abs(float(kps[0].co[0]) - float(frames[0])) < 1e-4
+        and abs(float(kps[-1].co[0]) - float(frames[-1])) < 1e-4
+    ):
+        buf = np.empty(n * 2, dtype=np.float32)
+        kps.foreach_get("co", buf)
+        return buf[1::2].astype(np.float64), True
+    return np.fromiter((float(fc.evaluate(float(f))) for f in frames), dtype=np.float64, count=n), True
+
+
+def _apply_bone_rot_adjust(
+    solved_bag,
+    pb: bpy.types.PoseBone,
+    frames: Sequence[int],
+    right_arm: Vector,
+    up_arm: Vector,
+    fwd_arm: Vector,
+    pitch_rad: np.ndarray,
+    yaw_rad: np.ndarray,
+    roll_rad: np.ndarray,
+    *,
+    swing_scale: float = 1.0,
+    stabilize: float = 0.0,
+    interpolation: str = "LINEAR",
+    handle_type: str = "AUTO_CLAMPED",
+) -> None:
+    """Apply live rotation scaling, stabilization, and local pitch/yaw/roll offset to a bone."""
+    n = len(frames)
+    if n == 0:
+        return
+
+    need_offset = bool(
+        np.max(np.abs(pitch_rad)) > 1e-6
+        or np.max(np.abs(yaw_rad)) > 1e-6
+        or np.max(np.abs(roll_rad)) > 1e-6
+    )
+    need_scale = abs(swing_scale - 1.0) > 1e-4
+    need_stab = stabilize > 1e-4
+    if not (need_offset or need_scale or need_stab):
+        return
+
+    try:
+        m_inv = pb.bone.matrix_local.to_3x3().inverted()
+    except ValueError:
+        m_inv = Matrix.Identity(3)
+    right_local = (m_inv @ right_arm).normalized()
+    up_local = (m_inv @ up_arm).normalized()
+    fwd_local = (m_inv @ fwd_arm).normalized()
+
+    rot_mode = pb.rotation_mode
+    eff_scale = swing_scale * (1.0 - max(0.0, min(1.0, stabilize)))
+
+    if rot_mode == "QUATERNION":
+        dp = compat.pose_bone_data_path(pb.name, "rotation_quaternion")
+        defaults = (1.0, 0.0, 0.0, 0.0)
+        raw = [_read_fc_samples_np(solved_bag, dp, k, frames, defaults[k]) for k in range(4)]
+        any_exist = any(ex for _, ex in raw)
+        if not any_exist and not need_offset:
+            return
+        qs = [Quaternion((float(raw[0][0][i]), float(raw[1][0][i]), float(raw[2][0][i]), float(raw[3][0][i]))) for i in range(n)]
+        for i in range(n):
+            if qs[i].dot(qs[i]) > 1e-12:
+                qs[i].normalize()
+            else:
+                qs[i] = Quaternion((1.0, 0.0, 0.0, 0.0))
+            if i > 0 and qs[i - 1].dot(qs[i]) < 0.0:
+                qs[i] = -qs[i]
+
+        if abs(eff_scale - 1.0) > 1e-4 and any_exist:
+            # Compute mean orientation on hemisphere and scale deviation around mean
+            mw = sum(q.w for q in qs) / float(n)
+            mx = sum(q.x for q in qs) / float(n)
+            my = sum(q.y for q in qs) / float(n)
+            mz = sum(q.z for q in qs) / float(n)
+            q_mean = Quaternion((mw, mx, my, mz))
+            if q_mean.dot(q_mean) > 1e-12:
+                q_mean.normalize()
+            else:
+                q_mean = Quaternion((1.0, 0.0, 0.0, 0.0))
+            q_mean_inv = q_mean.conjugated()
+            for i in range(n):
+                q_rel = q_mean_inv @ qs[i]
+                if q_rel.w < 0.0:
+                    q_rel = -q_rel
+                ax, ang = q_rel.to_axis_angle()
+                if ax.length_squared > 1e-12 and abs(ang) > 1e-6:
+                    qs[i] = (q_mean @ Quaternion(ax.normalized(), ang * eff_scale)).normalized()
+                else:
+                    qs[i] = q_mean.copy()
+
+        ch = [[0.0] * n, [0.0] * n, [0.0] * n, [0.0] * n]
+        prev_q: Optional[Quaternion] = None
+        for i in range(n):
+            q_out = qs[i]
+            if need_offset:
+                q_add = (
+                    Quaternion(up_local, float(yaw_rad[i]))
+                    @ Quaternion(right_local, float(pitch_rad[i]))
+                    @ Quaternion(fwd_local, float(roll_rad[i]))
+                )
+                q_out = (q_add @ q_out).normalized()
+            if prev_q is not None and prev_q.dot(q_out) < 0.0:
+                q_out = -q_out
+            prev_q = q_out
+            ch[0][i] = q_out.w
+            ch[1][i] = q_out.x
+            ch[2][i] = q_out.y
+            ch[3][i] = q_out.z
+        for k in range(4):
+            compat.write_fcurve_samples(
+                solved_bag,
+                dp,
+                k,
+                frames,
+                ch[k],
+                group_name=pb.name,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+    elif rot_mode == "AXIS_ANGLE":
+        dp = compat.pose_bone_data_path(pb.name, "rotation_axis_angle")
+        defaults = (0.0, 0.0, 1.0, 0.0)
+        raw = [_read_fc_samples_np(solved_bag, dp, k, frames, defaults[k]) for k in range(4)]
+        any_exist = any(ex for _, ex in raw)
+        if not any_exist and not need_offset:
+            return
+        qs = []
+        for i in range(n):
+            ax = Vector((float(raw[1][0][i]), float(raw[2][0][i]), float(raw[3][0][i])))
+            if ax.length_squared > 1e-12:
+                q = Quaternion(ax.normalized(), float(raw[0][0][i]))
+            else:
+                q = Quaternion((1.0, 0.0, 0.0, 0.0))
+            if i > 0 and qs[i - 1].dot(q) < 0.0:
+                q = -q
+            qs.append(q)
+        if abs(eff_scale - 1.0) > 1e-4 and any_exist:
+            q_mean = Quaternion(
+                (
+                    sum(q.w for q in qs) / float(n),
+                    sum(q.x for q in qs) / float(n),
+                    sum(q.y for q in qs) / float(n),
+                    sum(q.z for q in qs) / float(n),
+                )
+            )
+            q_mean.normalize() if q_mean.dot(q_mean) > 1e-12 else None
+            q_mean_inv = q_mean.conjugated()
+            for i in range(n):
+                q_rel = q_mean_inv @ qs[i]
+                if q_rel.w < 0.0:
+                    q_rel = -q_rel
+                ax, ang = q_rel.to_axis_angle()
+                if ax.length_squared > 1e-12 and abs(ang) > 1e-6:
+                    qs[i] = (q_mean @ Quaternion(ax.normalized(), ang * eff_scale)).normalized()
+                else:
+                    qs[i] = q_mean.copy()
+        ch = [[0.0] * n, [0.0] * n, [0.0] * n, [0.0] * n]
+        prev_axis: Optional[Vector] = None
+        for i in range(n):
+            q_out = qs[i]
+            if need_offset:
+                q_add = (
+                    Quaternion(up_local, float(yaw_rad[i]))
+                    @ Quaternion(right_local, float(pitch_rad[i]))
+                    @ Quaternion(fwd_local, float(roll_rad[i]))
+                )
+                q_out = (q_add @ q_out).normalized()
+            ax, ang = q_out.to_axis_angle()
+            if ax.length_squared < 1e-12:
+                ax = Vector((0.0, 0.0, 1.0))
+                ang = 0.0
+            else:
+                ax.normalize()
+            if prev_axis is not None and prev_axis.dot(ax) < 0.0:
+                ax = -ax
+                ang = -ang
+            prev_axis = ax
+            ch[0][i] = ang
+            ch[1][i] = ax.x
+            ch[2][i] = ax.y
+            ch[3][i] = ax.z
+        for k in range(4):
+            compat.write_fcurve_samples(
+                solved_bag,
+                dp,
+                k,
+                frames,
+                ch[k],
+                group_name=pb.name,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+    else:
+        from mathutils import Euler
+
+        dp = compat.pose_bone_data_path(pb.name, "rotation_euler")
+        raw = [_read_fc_samples_np(solved_bag, dp, k, frames, 0.0) for k in range(3)]
+        any_exist = any(ex for _, ex in raw)
+        if not any_exist and not need_offset:
+            return
+        vals = [raw[k][0].copy() for k in range(3)]
+        if abs(eff_scale - 1.0) > 1e-4 and any_exist:
+            for k in range(3):
+                mean_k = float(np.mean(vals[k]))
+                vals[k] = mean_k + (vals[k] - mean_k) * eff_scale
+        if not need_offset:
+            for k in range(3):
+                compat.write_fcurve_samples(
+                    solved_bag,
+                    dp,
+                    k,
+                    frames,
+                    vals[k].tolist(),
+                    group_name=pb.name,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+            return
+        ch = [[0.0] * n, [0.0] * n, [0.0] * n]
+        prev_e: Optional[Euler] = None
+        for i in range(n):
+            q_base = Euler((float(vals[0][i]), float(vals[1][i]), float(vals[2][i])), rot_mode).to_quaternion()
+            q_add = (
+                Quaternion(up_local, float(yaw_rad[i]))
+                @ Quaternion(right_local, float(pitch_rad[i]))
+                @ Quaternion(fwd_local, float(roll_rad[i]))
+            )
+            q_out = (q_add @ q_base).normalized()
+            e_out = q_out.to_euler(rot_mode, prev_e) if prev_e is not None else q_out.to_euler(rot_mode)
+            prev_e = e_out
+            ch[0][i] = e_out.x
+            ch[1][i] = e_out.y
+            ch[2][i] = e_out.z
+        for k in range(3):
+            compat.write_fcurve_samples(
+                solved_bag,
+                dp,
+                k,
+                frames,
+                ch[k],
+                group_name=pb.name,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+
+
+def _scale_bone_rot_around_zero(
+    solved_bag,
+    pb: bpy.types.PoseBone,
+    frames: Sequence[int],
+    scale: float,
+    interpolation: str,
+    handle_type: str,
+) -> None:
+    """Scale bone rotation angle around identity (ideal for foot heel/toe rocker controls)."""
+    n = len(frames)
+    if n == 0 or abs(scale - 1.0) < 1e-4:
+        return
+    rot_mode = pb.rotation_mode
+    if rot_mode == "QUATERNION":
+        dp = compat.pose_bone_data_path(pb.name, "rotation_quaternion")
+        defaults = (1.0, 0.0, 0.0, 0.0)
+        raw = [_read_fc_samples_np(solved_bag, dp, k, frames, defaults[k]) for k in range(4)]
+        if not any(ex for _, ex in raw):
+            return
+        ch = [[0.0] * n, [0.0] * n, [0.0] * n, [0.0] * n]
+        prev_q: Optional[Quaternion] = None
+        for i in range(n):
+            q = Quaternion((float(raw[0][0][i]), float(raw[1][0][i]), float(raw[2][0][i]), float(raw[3][0][i])))
+            if q.dot(q) > 1e-12:
+                q.normalize()
+            else:
+                q = Quaternion((1.0, 0.0, 0.0, 0.0))
+            if q.w < 0.0:
+                q = -q
+            ax, ang = q.to_axis_angle()
+            q_out = Quaternion(ax.normalized(), ang * scale).normalized() if (ax.length_squared > 1e-12 and abs(ang) > 1e-6) else Quaternion((1.0, 0.0, 0.0, 0.0))
+            if prev_q is not None and prev_q.dot(q_out) < 0.0:
+                q_out = -q_out
+            prev_q = q_out
+            ch[0][i] = q_out.w
+            ch[1][i] = q_out.x
+            ch[2][i] = q_out.y
+            ch[3][i] = q_out.z
+        for k in range(4):
+            compat.write_fcurve_samples(
+                solved_bag, dp, k, frames, ch[k],
+                group_name=pb.name, interpolation=interpolation, handle_type=handle_type,
+            )
+    elif rot_mode == "AXIS_ANGLE":
+        dp = compat.pose_bone_data_path(pb.name, "rotation_axis_angle")
+        vals, existed = _read_fc_samples_np(solved_bag, dp, 0, frames, 0.0)
+        if not existed:
+            return
+        compat.write_fcurve_samples(
+            solved_bag, dp, 0, frames, (vals * scale).tolist(),
+            group_name=pb.name, interpolation=interpolation, handle_type=handle_type,
+        )
+    else:
+        dp = compat.pose_bone_data_path(pb.name, "rotation_euler")
+        for k in range(3):
+            vals, existed = _read_fc_samples_np(solved_bag, dp, k, frames, 0.0)
+            if existed:
+                compat.write_fcurve_samples(
+                    solved_bag, dp, k, frames, (vals * scale).tolist(),
+                    group_name=pb.name, interpolation=interpolation, handle_type=handle_type,
+                )
+
+
+def _blend_action_onto_bag(
+    arm_obj: bpy.types.Object,
+    solved_bag,
+    clip_action: Optional[bpy.types.Action],
+    frames: Sequence[int],
+    weights: Sequence[float],
+    exclude_bones: set[str],
+    *,
+    interpolation: str = "LINEAR",
+    handle_type: str = "AUTO_CLAMPED",
+) -> None:
+    """Blend an external Blender 5.x Action clip onto ``solved_bag`` over ``weights`` (excluding feet/root)."""
+    if clip_action is None or not frames:
+        return
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if float(np.max(w_arr)) <= 1e-4:
+        return
+    slot = compat.find_object_slot(clip_action, arm_obj)
+    clip_bag = compat.get_channelbag(clip_action, slot)
+    if clip_bag is None or len(clip_bag.fcurves) == 0:
+        return
+
+    c_start, c_end = compat.action_frame_range(clip_action, slot)
+    c_span = max(1.0, float(c_end) - float(c_start))
+    n = len(frames)
+    f0 = float(frames[0])
+
+    for fc in clip_bag.fcurves:
+        dp = fc.data_path
+        bname = compat.bone_name_from_data_path(dp)
+        if bname is None or bname in exclude_bones:
+            continue
+        idx = int(fc.array_index)
+        default_v = 1.0 if ("rotation_quaternion" in dp and idx == 0) or ".scale" in dp else 0.0
+        base_vals, _ = _read_fc_samples_np(solved_bag, dp, idx, frames, default_v)
+        clip_vals = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            t_eval = float(c_start) + ((float(frames[i]) - f0) % c_span)
+            clip_vals[i] = float(fc.evaluate(t_eval))
+        blended = base_vals * (1.0 - w_arr) + clip_vals * w_arr
+        compat.write_fcurve_samples(
+            solved_bag,
+            dp,
+            idx,
+            frames,
+            blended.tolist(),
+            group_name=bname,
+            interpolation=interpolation,
+            handle_type=handle_type,
+        )
+
+
+def _find_arm_chain_bones(pbs, ctrls: dict[str, str], foot_set: set[str]) -> dict[str, str]:
+    """Find left/right upper-arm, forearm, and hand controls across Rigify, Mixamo, and custom rigs."""
+    def _first(cands: Sequence[str], keywords: Sequence[str], side_tok: str) -> str:
+        for c in cands:
+            if c and c in pbs and c not in foot_set:
+                return c
+        for pb in pbs:
+            if pb.name in foot_set or pb.name.startswith(("DEF-", "ORG-", "MCH-", "VIS-")):
+                continue
+            lo = pb.name.lower()
+            s = rig_analyzer.detect_bone_side(pb.name) or ""
+            if s != side_tok:
+                continue
+            if any(k in lo for k in keywords) and not all(pb.lock_rotation):
+                return pb.name
+        return ""
+
+    return {
+        "upper_l": _first((ctrls.get("arm_l", ""), "upper_arm_fk.L", "upper_arm.L", "LeftArm"), ("upper_arm", "upperarm", "arm"), "L"),
+        "upper_r": _first((ctrls.get("arm_r", ""), "upper_arm_fk.R", "upper_arm.R", "RightArm"), ("upper_arm", "upperarm", "arm"), "R"),
+        "forearm_l": _first(("forearm_fk.L", "forearm.L", "LeftForeArm"), ("forearm", "lowerarm", "elbow"), "L"),
+        "forearm_r": _first(("forearm_fk.R", "forearm.R", "RightForeArm"), ("forearm", "lowerarm", "elbow"), "R"),
+        "hand_l": _first(("hand_fk.L", "hand_ik.L", "hand.L", "LeftHand"), ("hand", "wrist"), "L"),
+        "hand_r": _first(("hand_fk.R", "hand_ik.R", "hand.R", "RightHand"), ("hand", "wrist"), "R"),
+    }
+
+
+def _apply_live_rig_bone_controls_bag(
+    arm_obj: bpy.types.Object,
+    solved_bag,
+    setup,
+    analysis: SourceCycleAnalysis,
+    frames: Sequence[int],
+    fps: float,
+    *,
+    interpolation: str = "LINEAR",
+    handle_type: str = "AUTO_CLAMPED",
+    dists: Optional[Sequence[float]] = None,
+    headings: Optional[Sequence[float]] = None,
+    jump_profile: Optional[dict] = None,
+) -> None:
+    """Apply all live rig bone controls, jump pitch, secondary overlap, transitions & upper-body overlays."""
+    n = len(frames)
+    if n == 0 or not _has_active_live_bone_controls(setup, jump_profile=jump_profile):
+        return
+
+    pbs = arm_obj.pose.bones
+    ctrls = _resolve_live_control_bones(arm_obj, setup, analysis.pelvis_name)
+    foot_set = set(analysis.foot_names)
+
+    up_arm = Vector((0.0, 0.0, 1.0))
+    fwd_arm = analysis.fwd_arm.normalized() if analysis.fwd_arm.length_squared > 1e-8 else Vector((0.0, -1.0, 0.0))
+    right_arm = fwd_arm.cross(up_arm)
+    if right_arm.length_squared < 1e-8:
+        right_arm = Vector((-1.0, 0.0, 0.0))
+    else:
+        right_arm.normalize()
+    left_arm = -right_arm
+
+    zeros = np.zeros(n, dtype=np.float64)
+    frames_np = np.asarray(frames, dtype=np.float64)
+    t_sec = (frames_np - frames_np[0]) / max(1.0, float(fps))
+
+    breathing = max(0.0, float(getattr(setup, "breathing_amount", 0.0)))
+    breath_wave = breathing * np.sin(2.0 * math.pi * 0.34 * t_sec) if breathing > 1e-4 else zeros
+
+    # 1. Pelvis / Torso live bob & sway scaling (only on independent non-root pelvis to keep 0mm slide)
+    hip_bob_s = float(getattr(setup, "hip_bob_scale_live", 1.0))
+    hip_sway_s = float(getattr(setup, "hip_sway_scale_live", 1.0))
+    pel_name = ctrls["pelvis"]
+    if (
+        pel_name
+        and pel_name != analysis.root_name
+        and pel_name not in foot_set
+        and (abs(hip_bob_s - 1.0) > 1e-4 or abs(hip_sway_s - 1.0) > 1e-4)
+    ):
+        pb_pel = pbs.get(pel_name)
+        if pb_pel is not None:
+            dp_loc = compat.pose_bone_data_path(pel_name, "location")
+            raw_loc = [_read_fc_samples_np(solved_bag, dp_loc, k, frames, 0.0) for k in range(3)]
+            if any(ex for _, ex in raw_loc):
+                loc_local = np.stack([raw_loc[0][0], raw_loc[1][0], raw_loc[2][0]], axis=1)
+                m_pel = np.array(pb_pel.bone.matrix_local.to_3x3(), dtype=np.float64)
+                try:
+                    m_pel_inv = np.linalg.inv(m_pel)
+                except np.linalg.LinAlgError:
+                    m_pel_inv = np.eye(3, dtype=np.float64)
+                loc_arm = loc_local @ m_pel.T
+                mean_arm = np.mean(loc_arm, axis=0, keepdims=True)
+                dev_arm = loc_arm - mean_arm
+                if abs(hip_bob_s - 1.0) > 1e-4:
+                    dev_arm[:, 2] *= hip_bob_s
+                if abs(hip_sway_s - 1.0) > 1e-4:
+                    lat_axis = np.array([left_arm.x, left_arm.y, left_arm.z], dtype=np.float64)
+                    proj = (dev_arm @ lat_axis)[:, None] * lat_axis[None, :]
+                    dev_arm = (dev_arm - proj) + proj * hip_sway_s
+                out_local = (mean_arm + dev_arm) @ m_pel_inv.T
+                for k in range(3):
+                    compat.write_fcurve_samples(
+                        solved_bag,
+                        dp_loc,
+                        k,
+                        frames,
+                        out_local[:, k].tolist(),
+                        group_name=pel_name,
+                        interpolation=interpolation,
+                        handle_type=handle_type,
+                    )
+
+    # 2. Spine / Chest live pitch, roll, yaw & breathing
+    sp_pitch = math.radians(float(getattr(setup, "spine_pitch_offset_deg", 0.0)))
+    sp_roll = math.radians(float(getattr(setup, "spine_roll_offset_deg", 0.0)))
+    sp_yaw = math.radians(float(getattr(setup, "spine_yaw_offset_deg", 0.0)))
+    spine_name = ctrls["spine"] or (pel_name if pel_name != analysis.root_name else "")
+    if spine_name and spine_name not in foot_set and (
+        abs(sp_pitch) > 1e-5 or abs(sp_roll) > 1e-5 or abs(sp_yaw) > 1e-5 or breathing > 1e-4
+    ):
+        pb_sp = pbs.get(spine_name)
+        if pb_sp is not None:
+            pitch_arr = np.full(n, sp_pitch, dtype=np.float64) - math.radians(2.8) * breath_wave
+            yaw_arr = np.full(n, sp_yaw, dtype=np.float64)
+            roll_arr = np.full(n, sp_roll, dtype=np.float64)
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pb_sp,
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                pitch_arr,
+                yaw_arr,
+                roll_arr,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+
+    # 3. Head & Neck live pitch, yaw, tilt, stabilization & breathing counter-nod
+    hd_pitch = math.radians(float(getattr(setup, "head_pitch_offset_deg", 0.0)))
+    hd_yaw = math.radians(float(getattr(setup, "head_yaw_offset_deg", 0.0)))
+    hd_tilt = math.radians(float(getattr(setup, "head_tilt_offset_deg", 0.0)))
+    hd_stab = max(0.0, min(1.0, float(getattr(setup, "head_stabilize", 0.0))))
+    head_name = ctrls["head"]
+    neck_name = ctrls["neck"]
+    has_neck = bool(neck_name and neck_name != head_name and neck_name in pbs and neck_name not in foot_set)
+    if has_neck and (abs(hd_pitch) > 1e-5 or abs(hd_yaw) > 1e-5 or abs(hd_tilt) > 1e-5):
+        _apply_bone_rot_adjust(
+            solved_bag,
+            pbs[neck_name],
+            frames,
+            right_arm,
+            up_arm,
+            fwd_arm,
+            np.full(n, hd_pitch * 0.30, dtype=np.float64),
+            np.full(n, hd_yaw * 0.30, dtype=np.float64),
+            np.full(n, hd_tilt * 0.30, dtype=np.float64),
+            stabilize=hd_stab * 0.35,
+            interpolation=interpolation,
+            handle_type=handle_type,
+        )
+    if head_name and head_name in pbs and head_name not in foot_set and (
+        abs(hd_pitch) > 1e-5
+        or abs(hd_yaw) > 1e-5
+        or abs(hd_tilt) > 1e-5
+        or hd_stab > 1e-4
+        or breathing > 1e-4
+    ):
+        hd_w = 0.70 if has_neck else 1.0
+        _apply_bone_rot_adjust(
+            solved_bag,
+            pbs[head_name],
+            frames,
+            right_arm,
+            up_arm,
+            fwd_arm,
+            np.full(n, hd_pitch * hd_w, dtype=np.float64) + math.radians(1.2) * breath_wave,
+            np.full(n, hd_yaw * hd_w, dtype=np.float64),
+            np.full(n, hd_tilt * hd_w, dtype=np.float64),
+            stabilize=hd_stab,
+            interpolation=interpolation,
+            handle_type=handle_type,
+        )
+
+    # 4. Shoulders shrug & breathing lift
+    shrug_rad = math.radians(float(getattr(setup, "shoulder_shrug_deg", 0.0)))
+    if abs(shrug_rad) > 1e-5 or breathing > 1e-4:
+        sh_wave = np.full(n, shrug_rad, dtype=np.float64) + math.radians(1.6) * breath_wave
+        for side_key, sign in (("shoulder_l", 1.0), ("shoulder_r", -1.0)):
+            sname = ctrls[side_key]
+            if sname and sname in pbs and sname not in foot_set:
+                _apply_bone_rot_adjust(
+                    solved_bag,
+                    pbs[sname],
+                    frames,
+                    right_arm,
+                    up_arm,
+                    fwd_arm,
+                    zeros,
+                    zeros,
+                    sh_wave * sign,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+    # 5. Live arm swing scale (FK upper/forearm + IK hand)
+    arm_swing_s = float(getattr(setup, "arm_swing_scale_live", 1.0))
+    if abs(arm_swing_s - 1.0) > 1e-4:
+        arm_targets: list[str] = []
+        for cand in (
+            ctrls["arm_l"],
+            ctrls["arm_r"],
+            "upper_arm_fk.L",
+            "upper_arm_fk.R",
+            "forearm_fk.L",
+            "forearm_fk.R",
+            "hand_ik.L",
+            "hand_ik.R",
+        ):
+            if cand and cand in pbs and cand not in foot_set and cand not in arm_targets:
+                arm_targets.append(cand)
+        for aname in arm_targets:
+            pb_a = pbs[aname]
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pb_a,
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                zeros,
+                zeros,
+                zeros,
+                swing_scale=arm_swing_s,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+            # Also scale IK hand translation swing around mean
+            if "ik" in aname.lower():
+                dp_loc = compat.pose_bone_data_path(aname, "location")
+                for k in range(3):
+                    vals, ex = _read_fc_samples_np(solved_bag, dp_loc, k, frames, 0.0)
+                    if ex:
+                        mk = float(np.mean(vals))
+                        scaled = mk + (vals - mk) * arm_swing_s
+                        compat.write_fcurve_samples(
+                            solved_bag,
+                            dp_loc,
+                            k,
+                            frames,
+                            scaled.tolist(),
+                            group_name=aname,
+                            interpolation=interpolation,
+                            handle_type=handle_type,
+                        )
+
+    # 6. Wrist relax pitch offset
+    wrist_rad = math.radians(float(getattr(setup, "wrist_relax_deg", 0.0)))
+    if abs(wrist_rad) > 1e-5:
+        wrist_bones: list[str] = []
+        for cand in ("hand_fk.L", "hand_fk.R", "hand_ik.L", "hand_ik.R", "hand.L", "hand.R"):
+            if cand in pbs and cand not in foot_set and cand not in wrist_bones:
+                wrist_bones.append(cand)
+        if not wrist_bones:
+            for pb in pbs:
+                lo = pb.name.lower()
+                if (
+                    ("hand" in lo or "wrist" in lo)
+                    and pb.name not in foot_set
+                    and not pb.name.startswith(("DEF-", "ORG-", "MCH-", "VIS-"))
+                    and not all(pb.lock_rotation)
+                ):
+                    wrist_bones.append(pb.name)
+                    if len(wrist_bones) >= 2:
+                        break
+        for wname in wrist_bones:
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pbs[wname],
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                np.full(n, wrist_rad, dtype=np.float64),
+                zeros,
+                zeros,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+
+    # 7. Knee / Elbow pole lateral spread (positive = knees out, negative = knees in)
+    knee_out = float(getattr(setup, "knee_out_offset", 0.0))
+    if abs(knee_out) > 1e-5:
+        for side_key, sign in (("pole_l", 1.0), ("pole_r", -1.0)):
+            pname = ctrls[side_key]
+            if not pname or pname not in pbs or pname in foot_set:
+                continue
+            pb_p = pbs[pname]
+            try:
+                m_inv = pb_p.bone.matrix_local.to_3x3().inverted()
+            except ValueError:
+                m_inv = Matrix.Identity(3)
+            delta_local = m_inv @ (left_arm * (knee_out * sign))
+            dp_loc = compat.pose_bone_data_path(pname, "location")
+            for k in range(3):
+                vals, _ = _read_fc_samples_np(solved_bag, dp_loc, k, frames, 0.0)
+                vals = vals + float(delta_local[k])
+                compat.write_fcurve_samples(
+                    solved_bag,
+                    dp_loc,
+                    k,
+                    frames,
+                    vals.tolist(),
+                    group_name=pname,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+    # 8. Foot rocker live scale (heel/toe roll bones) & foot ankle pitch offset
+    foot_roll_s = float(getattr(setup, "foot_roll_scale_live", 1.0))
+    if abs(foot_roll_s - 1.0) > 1e-4:
+        rocker_bones: list[str] = []
+        for cand in (
+            "foot_heel_ik.L",
+            "foot_heel_ik.R",
+            "toe_ik.L",
+            "toe_ik.R",
+            "foot_spin_ik.L",
+            "foot_spin_ik.R",
+        ):
+            if cand in pbs and cand not in foot_set:
+                rocker_bones.append(cand)
+        if not rocker_bones:
+            for pb in pbs:
+                lo = pb.name.lower()
+                if (
+                    ("heel" in lo or "toe" in lo or "ball" in lo)
+                    and pb.name not in foot_set
+                    and not pb.name.startswith(("DEF-", "ORG-", "MCH-", "VIS-"))
+                ):
+                    rocker_bones.append(pb.name)
+        for rname in rocker_bones:
+            _scale_bone_rot_around_zero(
+                solved_bag, pbs[rname], frames, foot_roll_s, interpolation, handle_type
+            )
+
+    foot_pitch_rad = math.radians(float(getattr(setup, "foot_pitch_offset_deg", 0.0)))
+    if abs(foot_pitch_rad) > 1e-5:
+        for fn in analysis.foot_names:
+            pb_f = pbs.get(fn)
+            if pb_f is not None:
+                _apply_bone_rot_adjust(
+                    solved_bag,
+                    pb_f,
+                    frames,
+                    right_arm,
+                    up_arm,
+                    fwd_arm,
+                    np.full(n, foot_pitch_rad, dtype=np.float64),
+                    zeros,
+                    zeros,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+    # 9. Jump airborne pitch & arm lift (zero foot impact)
+    if jump_profile and jump_profile.get("events_resolved"):
+        j_pitch = np.asarray(jump_profile["pitch"], dtype=np.float64)
+        j_air = np.asarray(jump_profile["airborne"], dtype=np.float64)
+        if spine_name and spine_name in pbs and spine_name not in foot_set:
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pbs[spine_name],
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                j_pitch,
+                zeros,
+                zeros,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+        if float(np.max(j_air)) > 1e-4:
+            arms_j = _find_arm_chain_bones(pbs, ctrls, foot_set)
+            for key_a, sgn_a in (("upper_l", 1.0), ("upper_r", -1.0)):
+                aname = arms_j.get(key_a, "")
+                if aname and aname in pbs:
+                    _apply_bone_rot_adjust(
+                        solved_bag,
+                        pbs[aname],
+                        frames,
+                        right_arm,
+                        up_arm,
+                        fwd_arm,
+                        -math.radians(16.0) * j_air,
+                        zeros,
+                        math.radians(18.0) * sgn_a * j_air,
+                        interpolation=interpolation,
+                        handle_type=handle_type,
+                    )
+
+    # 10. Secondary Overlap & Inertia (spring/drag physics across spine -> neck -> head -> arms -> prop)
+    if (
+        bool(getattr(setup, "enable_secondary_overlap", False))
+        and float(getattr(setup, "overlap_strength", 0.0)) > 1e-4
+        and dists is not None
+        and headings is not None
+    ):
+        pel_dz_ov = jump_profile["pelvis_dz"] if (jump_profile and jump_profile.get("events_resolved")) else None
+        ov_res = motion_plan.compute_secondary_overlap_spring(
+            dists,
+            headings,
+            pelvis_dz=pel_dz_ov,
+            fps=fps,
+            strength=float(getattr(setup, "overlap_strength", 0.65)),
+            damping=float(getattr(setup, "overlap_damping", 0.45)),
+            stiffness=float(getattr(setup, "overlap_stiffness", 2.2)),
+            delay_frames=float(getattr(setup, "overlap_delay_frames", 2.0)),
+        )
+        tier_map: list[tuple[str, str]] = [
+            ("spine", spine_name),
+            ("neck", neck_name if has_neck else ""),
+            ("head", head_name),
+        ]
+        prop_bn = str(getattr(setup, "overlap_prop_bone", "") or "").strip()
+        if prop_bn and prop_bn in pbs and prop_bn not in foot_set:
+            tier_map.append(("prop", prop_bn))
+
+        for tier_key, bname in tier_map:
+            if not bname or bname not in pbs or bname in foot_set:
+                continue
+            td = ov_res[tier_key]
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pbs[bname],
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                np.asarray(td["pitch"], dtype=np.float64),
+                np.asarray(td["yaw"], dtype=np.float64),
+                np.asarray(td["roll"], dtype=np.float64),
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+        arm_td = ov_res["arms"]
+        arm_p = np.asarray(arm_td["pitch"], dtype=np.float64)
+        arm_r = np.asarray(arm_td["roll"], dtype=np.float64)
+        arm_y = np.asarray(arm_td["yaw"], dtype=np.float64)
+        arms_ov = _find_arm_chain_bones(pbs, ctrls, foot_set)
+        for key_a in ("upper_l", "upper_r"):
+            aname = arms_ov.get(key_a, "")
+            if aname and aname in pbs:
+                _apply_bone_rot_adjust(
+                    solved_bag,
+                    pbs[aname],
+                    frames,
+                    right_arm,
+                    up_arm,
+                    fwd_arm,
+                    arm_p,
+                    arm_y,
+                    arm_r,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+    # 11. Dedicated Start / Stop / Pivot-Turn Transitions (procedural + optional custom clip blending)
+    if (
+        bool(getattr(setup, "enable_smart_transitions", False))
+        and dists is not None
+        and headings is not None
+    ):
+        tr = motion_plan.compute_transition_envelopes(
+            dists,
+            headings,
+            fps=fps,
+            start_frames=int(getattr(setup, "transition_start_frames", 14)),
+            stop_frames=int(getattr(setup, "transition_stop_frames", 16)),
+        )
+        start_w = np.asarray(tr["start_w"], dtype=np.float64)
+        stop_w = np.asarray(tr["stop_w"], dtype=np.float64)
+        pivot_w = np.asarray(tr["pivot_w"], dtype=np.float64)
+        pivot_sgn = np.asarray(tr["pivot_sign"], dtype=np.float64)
+        piv_ant = max(0.0, float(getattr(setup, "pivot_turn_anticipation", 0.65)))
+
+        # Procedural launch lean-in, stop settle, and corner head/chest lead-in
+        if spine_name and spine_name in pbs and spine_name not in foot_set:
+            sp_tr_pitch = math.radians(7.5) * start_w - math.radians(5.5) * stop_w
+            sp_tr_yaw = math.radians(12.0) * piv_ant * pivot_w * pivot_sgn
+            sp_tr_roll = math.radians(4.0) * piv_ant * pivot_w * pivot_sgn
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pbs[spine_name],
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                sp_tr_pitch,
+                sp_tr_yaw,
+                sp_tr_roll,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+        if head_name and head_name in pbs and head_name not in foot_set:
+            hd_tr_pitch = -math.radians(4.0) * start_w + math.radians(2.5) * stop_w
+            hd_tr_yaw = math.radians(20.0) * piv_ant * pivot_w * pivot_sgn
+            _apply_bone_rot_adjust(
+                solved_bag,
+                pbs[head_name],
+                frames,
+                right_arm,
+                up_arm,
+                fwd_arm,
+                hd_tr_pitch,
+                hd_tr_yaw,
+                zeros,
+                interpolation=interpolation,
+                handle_type=handle_type,
+            )
+
+        # Optional custom Blender Action transition clips (excluding root/feet for 0.0mm slide)
+        tr_exclude = {analysis.root_name} | foot_set
+        for attr_act, w_vec in (
+            ("start_transition_action", start_w),
+            ("stop_transition_action", stop_w),
+            ("pivot_turn_action", pivot_w),
+        ):
+            clip_act = getattr(setup, attr_act, None)
+            if clip_act is not None and float(np.max(w_vec)) > 1e-4:
+                _blend_action_onto_bag(
+                    arm_obj,
+                    solved_bag,
+                    clip_act,
+                    frames,
+                    w_vec,
+                    tr_exclude,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+    # 12. Upper-Body Pose & Cycle Layering (non-destructive overlays; zero foot impact)
+    ub_mode = str(getattr(setup, "upper_body_overlay", "NONE"))
+    ub_blend = max(0.0, min(1.0, float(getattr(setup, "upper_body_overlay_blend", 1.0))))
+    if ub_mode != "NONE" and ub_blend > 1e-4:
+        if ub_mode == "CUSTOM_UPPER":
+            ub_act = getattr(setup, "upper_body_overlay_action", None)
+            if ub_act is not None:
+                ub_exclude = {analysis.root_name, analysis.pelvis_name} | foot_set
+                _blend_action_onto_bag(
+                    arm_obj,
+                    solved_bag,
+                    ub_act,
+                    frames,
+                    [ub_blend] * n,
+                    ub_exclude,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+        else:
+            arms_ub = _find_arm_chain_bones(pbs, ctrls, foot_set)
+            wave_spd = max(0.1, float(getattr(setup, "upper_body_wave_speed", 1.0)))
+            wave_sig = np.sin(2.0 * math.pi * 1.45 * wave_spd * t_sec)
+            scan_sig = np.sin(2.0 * math.pi * 0.42 * wave_spd * t_sec)
+            damp_scale = max(0.15, 1.0 - 0.80 * ub_blend)
+
+            def _pose_arm(slot_key: str, pitch_d, yaw_d, roll_d, use_damp: bool = True):
+                bn = arms_ub.get(slot_key, "")
+                if not bn or bn not in pbs:
+                    return
+                p_v = np.radians(pitch_d) * ub_blend if isinstance(pitch_d, np.ndarray) else np.full(n, math.radians(float(pitch_d)) * ub_blend, dtype=np.float64)
+                y_v = np.radians(yaw_d) * ub_blend if isinstance(yaw_d, np.ndarray) else np.full(n, math.radians(float(yaw_d)) * ub_blend, dtype=np.float64)
+                r_v = np.radians(roll_d) * ub_blend if isinstance(roll_d, np.ndarray) else np.full(n, math.radians(float(roll_d)) * ub_blend, dtype=np.float64)
+                _apply_bone_rot_adjust(
+                    solved_bag,
+                    pbs[bn],
+                    frames,
+                    right_arm,
+                    up_arm,
+                    fwd_arm,
+                    p_v,
+                    y_v,
+                    r_v,
+                    swing_scale=damp_scale if use_damp else 1.0,
+                    interpolation=interpolation,
+                    handle_type=handle_type,
+                )
+
+            if ub_mode == "CARRY_BOX":
+                if spine_name and spine_name in pbs and spine_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[spine_name], frames, right_arm, up_arm, fwd_arm,
+                        np.full(n, math.radians(-5.0) * ub_blend, dtype=np.float64), zeros, zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                _pose_arm("upper_l", -38.0, 12.0, -8.0)
+                _pose_arm("upper_r", -38.0, -12.0, 8.0)
+                _pose_arm("forearm_l", -62.0, 22.0, 0.0)
+                _pose_arm("forearm_r", -62.0, -22.0, 0.0)
+            elif ub_mode == "CARRY_RIFLE":
+                if spine_name and spine_name in pbs and spine_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[spine_name], frames, right_arm, up_arm, fwd_arm,
+                        np.full(n, math.radians(6.0) * ub_blend, dtype=np.float64),
+                        np.full(n, math.radians(-14.0) * ub_blend, dtype=np.float64), zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                if head_name and head_name in pbs and head_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[head_name], frames, right_arm, up_arm, fwd_arm,
+                        zeros, np.full(n, math.radians(14.0) * ub_blend, dtype=np.float64), zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                _pose_arm("upper_l", -48.0, 28.0, -12.0)
+                _pose_arm("upper_r", -32.0, -18.0, 16.0)
+                _pose_arm("forearm_l", -52.0, 34.0, 0.0)
+                _pose_arm("forearm_r", -78.0, -24.0, 0.0)
+            elif ub_mode == "HOLD_PHONE":
+                if head_name and head_name in pbs and head_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[head_name], frames, right_arm, up_arm, fwd_arm,
+                        np.full(n, math.radians(18.0) * ub_blend, dtype=np.float64),
+                        np.full(n, math.radians(-6.0) * ub_blend, dtype=np.float64), zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                _pose_arm("upper_r", -32.0, -18.0, 10.0)
+                _pose_arm("forearm_r", -76.0, -28.0, 0.0)
+                _pose_arm("hand_r", -12.0, 0.0, 14.0)
+            elif ub_mode == "HANDS_POCKETS":
+                if spine_name and spine_name in pbs and spine_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[spine_name], frames, right_arm, up_arm, fwd_arm,
+                        np.full(n, math.radians(4.0) * ub_blend, dtype=np.float64), zeros, zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                _pose_arm("upper_l", 14.0, -10.0, 12.0)
+                _pose_arm("upper_r", 14.0, 10.0, -12.0)
+                _pose_arm("forearm_l", -46.0, 24.0, 0.0)
+                _pose_arm("forearm_r", -46.0, -24.0, 0.0)
+            elif ub_mode == "WAVE_GREET":
+                _pose_arm("upper_r", -92.0 + 4.0 * wave_sig, -12.0, 32.0 + 6.0 * wave_sig)
+                _pose_arm("forearm_r", -38.0, -10.0, 18.0 * wave_sig)
+                _pose_arm("hand_r", 0.0, 0.0, 14.0 * wave_sig)
+            elif ub_mode == "FLASHLIGHT":
+                if head_name and head_name in pbs and head_name not in foot_set:
+                    _apply_bone_rot_adjust(
+                        solved_bag, pbs[head_name], frames, right_arm, up_arm, fwd_arm,
+                        zeros, np.radians(16.0 * scan_sig) * ub_blend, zeros,
+                        interpolation=interpolation, handle_type=handle_type,
+                    )
+                _pose_arm("upper_r", -48.0, -8.0 + 18.0 * scan_sig, 8.0)
+                _pose_arm("forearm_r", -44.0, -8.0 + 12.0 * scan_sig, 0.0)
+
+
+def _finalize_solved_keyframes(solved_bag, setup) -> None:
+    """Apply clean keyframe reduction and Bezier handle types according to ``setup.keyframe_mode``."""
+    kf_mode = str(getattr(setup, "keyframe_mode", "DENSE_LIVE"))
+    if kf_mode == "DENSE_LIVE":
+        return
+
+    interp = str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+    htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+    smart = bool(getattr(setup, "smart_contact_handles", True))
+    extrema = bool(getattr(setup, "clean_preserve_extrema", True))
+    tol = max(1e-5, float(getattr(setup, "keyframe_clean_tolerance", 0.0025)))
+    step = max(2, int(getattr(setup, "keyframe_pose_step", 4)))
+
+    if kf_mode == "DENSE_BEZIER":
+        if smart or interp != "LINEAR":
+            compat.apply_fcurve_handle_types(
+                solved_bag,
+                interpolation=interp,
+                handle_type=htype,
+                smart_contact_handles=smart,
+            )
+    elif kf_mode == "CLEAN_REDUCED":
+        compat.clean_channelbag_keyframes(
+            solved_bag,
+            pos_tol=tol,
+            rot_tol=tol * 2.5,
+            interpolation=interp,
+            handle_type=htype,
+            preserve_extrema=extrema,
+            smart_contact_handles=smart,
+            step_interval=0,
+        )
+    elif kf_mode == "STEPPED_KEYPOSES":
+        compat.clean_channelbag_keyframes(
+            solved_bag,
+            pos_tol=tol,
+            rot_tol=tol * 2.5,
+            interpolation=interp,
+            handle_type=htype,
+            preserve_extrema=extrema,
+            smart_contact_handles=smart,
+            step_interval=step,
+        )
+

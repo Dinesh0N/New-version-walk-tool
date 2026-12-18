@@ -24,6 +24,8 @@ _TIMER_REGISTERED: bool = False
 _CROWD_TIMER_REGISTERED: bool = False
 _DRAW_HANDLE = None
 _OVERLAY_BATCH_CACHE: dict[tuple, list[tuple[tuple, object]]] = {}
+_HEATMAP_BATCH_CACHE: dict[tuple, object] = {}
+_TRAJ_BATCH_CACHE: dict[tuple, dict] = {}
 
 _MARKER_COLORS = {
     "PAUSE": (1.0, 0.32, 0.32, 0.9),
@@ -31,6 +33,7 @@ _MARKER_COLORS = {
     "GAIT": (0.25, 0.95, 0.45, 0.9),
     "FACING": (0.75, 0.4, 1.0, 0.9),
     "TURN": (0.2, 0.9, 1.0, 0.9),
+    "JUMP": (0.12, 0.96, 0.92, 0.95),
 }
 
 _CROWD_SYNC_GAIT_ATTRS = (
@@ -88,6 +91,46 @@ _CROWD_SYNC_LIVE_ATTRS = (
     "preview_window_radius",
     "use_nla_layer",
     "acting_action",
+    "hip_bob_scale_live",
+    "hip_sway_scale_live",
+    "spine_pitch_offset_deg",
+    "spine_roll_offset_deg",
+    "spine_yaw_offset_deg",
+    "head_pitch_offset_deg",
+    "head_yaw_offset_deg",
+    "head_tilt_offset_deg",
+    "head_stabilize",
+    "shoulder_shrug_deg",
+    "arm_swing_scale_live",
+    "wrist_relax_deg",
+    "breathing_amount",
+    "knee_out_offset",
+    "foot_roll_scale_live",
+    "foot_pitch_offset_deg",
+    "keyframe_mode",
+    "keyframe_interpolation",
+    "keyframe_handle_type",
+    "smart_contact_handles",
+    "clean_preserve_extrema",
+    "keyframe_clean_tolerance",
+    "keyframe_pose_step",
+    "enable_secondary_overlap",
+    "overlap_strength",
+    "overlap_damping",
+    "overlap_stiffness",
+    "overlap_delay_frames",
+    "overlap_prop_bone",
+    "enable_smart_transitions",
+    "transition_start_frames",
+    "transition_stop_frames",
+    "pivot_turn_anticipation",
+    "start_transition_action",
+    "stop_transition_action",
+    "pivot_turn_action",
+    "upper_body_overlay",
+    "upper_body_overlay_blend",
+    "upper_body_overlay_action",
+    "upper_body_wave_speed",
 )
 
 
@@ -107,13 +150,16 @@ def is_solving() -> bool:
 
 
 def invalidate_overlay_cache(arm_name: Optional[str] = None) -> None:
-    """Clear cached GPU overlay batches when footsteps or markers change."""
+    """Clear cached GPU overlay, heatmap, and trajectory batches when solve results change."""
     if arm_name is None:
         _OVERLAY_BATCH_CACHE.clear()
+        _HEATMAP_BATCH_CACHE.clear()
+        _TRAJ_BATCH_CACHE.clear()
         return
-    for k in list(_OVERLAY_BATCH_CACHE.keys()):
-        if k[0] == arm_name:
-            _OVERLAY_BATCH_CACHE.pop(k, None)
+    for cache in (_OVERLAY_BATCH_CACHE, _HEATMAP_BATCH_CACHE, _TRAJ_BATCH_CACHE):
+        for k in list(cache.keys()):
+            if k[0] == arm_name:
+                cache.pop(k, None)
 
 
 def tag_view3d_redraw() -> None:
@@ -462,6 +508,14 @@ def on_load_post(_dummy=None) -> None:
     _CROWD_PENDING_QUEUE.clear()
     _REGEN_GAIT_QUEUE.clear()
     _OVERLAY_BATCH_CACHE.clear()
+    _HEATMAP_BATCH_CACHE.clear()
+    _TRAJ_BATCH_CACHE.clear()
+    try:
+        from . import viewport_gizmos
+
+        viewport_gizmos.clear_gizmo_caches()
+    except Exception:
+        pass
     footwork_solver.clear_runtime_caches()
 
 
@@ -520,6 +574,17 @@ def _build_overlay_batches(
         top = pos + Vector((0.0, 0.0, 0.35))
         pts = batches_by_color.setdefault(col, [])
         pts.extend((p_n, p_e, p_e, p_s, p_s, p_w, p_w, p_n, pos, top))
+        # Draw ballistic parabolic arc preview for JUMP events
+        if mk.get("type") == "JUMP" and "pos_end" in mk:
+            p_end = mk["pos_end"] + Vector((0.0, 0.0, 0.02))
+            h_arc = max(0.05, float(mk.get("height", 0.55)))
+            segs = 14
+            prev_p = pos
+            for s_i in range(1, segs + 1):
+                u = float(s_i) / float(segs)
+                cur_p = pos.lerp(p_end, u) + Vector((0.0, 0.0, 4.0 * h_arc * u * (1.0 - u)))
+                pts.extend((prev_p, cur_p))
+                prev_p = cur_p
 
     built: list[tuple[tuple, object]] = []
     for col, pts in batches_by_color.items():
@@ -531,7 +596,7 @@ def _build_overlay_batches(
 
 
 def _draw_footsteps_3d() -> None:
-    """Vulkan/OpenGL-safe cached 3D Viewport overlay drawing planted footsteps & event markers."""
+    """Vulkan/OpenGL-safe cached 3D Viewport overlay: footsteps, markers, heatmap & foot arcs."""
     if bpy.app.background:
         return
     context = bpy.context
@@ -544,17 +609,30 @@ def _draw_footsteps_3d() -> None:
 
     idx = max(0, min(state.active_setup_index, len(state.setups) - 1))
     setup = state.setups[idx]
-    if not setup.show_footstep_overlay or setup.armature_object is None:
+    if setup.armature_object is None:
         return
 
-    arm_name = setup.armature_object.name
-    steps = footwork_solver.get_overlay_footsteps(arm_name)
-    markers = footwork_solver.get_overlay_markers(arm_name)
-    if not steps and not markers:
+    show_steps = bool(setup.show_footstep_overlay)
+    hm_mode = str(getattr(setup, "path_heatmap_mode", "OFF"))
+    show_hm = hm_mode != "OFF" and setup.path_object is not None
+    show_traj = bool(getattr(setup, "show_foot_trajectories", False))
+
+    preview_pt = None
+    try:
+        from . import viewport_gizmos
+
+        preview_pt = viewport_gizmos.get_preview_point()
+    except Exception:
+        preview_pt = None
+
+    if not (show_steps or show_hm or show_traj or preview_pt is not None):
         return
 
     import gpu
+    from gpu_extras.batch import batch_for_shader
 
+    arm_name = setup.armature_object.name
+    rev = footwork_solver.get_overlay_revision(arm_name)
     left_col = (0.15, 0.85, 0.95, 0.85)
     right_col = (1.0, 0.55, 0.15, 0.85)
 
@@ -564,24 +642,143 @@ def _draw_footsteps_3d() -> None:
         left_col = tuple(prefs.overlay_left_color)
         right_col = tuple(prefs.overlay_right_color)
 
-    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-    rev = footwork_solver.get_overlay_revision(arm_name)
-    cache_key = (arm_name, rev, left_col, right_col)
-    built_batches = _OVERLAY_BATCH_CACHE.get(cache_key)
-    if built_batches is None:
-        if len(_OVERLAY_BATCH_CACHE) > 32:
-            _OVERLAY_BATCH_CACHE.clear()
-        built_batches = _build_overlay_batches(shader, steps, markers, left_col, right_col)
-        _OVERLAY_BATCH_CACHE[cache_key] = built_batches
-
     gpu.state.blend_set("ALPHA")
-    gpu.state.line_width_set(2.0)
     try:
-        shader.bind()
-        for col, batch in built_batches:
-            shader.uniform_float("color", col)
-            batch.draw(shader)
+        # 1. Planted footsteps & event markers
+        if show_steps:
+            steps = footwork_solver.get_overlay_footsteps(arm_name)
+            markers = footwork_solver.get_overlay_markers(arm_name)
+            if steps or markers:
+                shader_u = gpu.shader.from_builtin("UNIFORM_COLOR")
+                cache_key = (arm_name, rev, left_col, right_col)
+                built_batches = _OVERLAY_BATCH_CACHE.get(cache_key)
+                if built_batches is None:
+                    if len(_OVERLAY_BATCH_CACHE) > 32:
+                        _OVERLAY_BATCH_CACHE.clear()
+                    built_batches = _build_overlay_batches(
+                        shader_u, steps, markers, left_col, right_col
+                    )
+                    _OVERLAY_BATCH_CACHE[cache_key] = built_batches
+                gpu.state.line_width_set(2.0)
+                shader_u.bind()
+                for col, batch in built_batches:
+                    shader_u.uniform_float("color", col)
+                    batch.draw(shader_u)
+
+        # 2. Speed / Slope / Curvature Heatmap Overlay (Vulkan-safe SMOOTH_COLOR)
+        if show_hm:
+            hm_key = (arm_name, rev, hm_mode)
+            hm_batch = _HEATMAP_BATCH_CACHE.get(hm_key)
+            shader_s = gpu.shader.from_builtin("SMOOTH_COLOR")
+            if hm_batch is None:
+                fps = scene.render.fps / max(1e-6, scene.render.fps_base)
+                hm_pts, hm_cols = footwork_solver.get_overlay_heatmap(
+                    arm_name, mode=hm_mode, path_obj=setup.path_object, fps=fps
+                )
+                if len(hm_pts) >= 2:
+                    if len(_HEATMAP_BATCH_CACHE) > 24:
+                        _HEATMAP_BATCH_CACHE.clear()
+                    hm_batch = batch_for_shader(
+                        shader_s,
+                        "LINE_STRIP",
+                        {"pos": hm_pts, "color": hm_cols},
+                    )
+                    _HEATMAP_BATCH_CACHE[hm_key] = hm_batch
+            if hm_batch is not None:
+                gpu.state.line_width_set(4.5)
+                shader_s.bind()
+                hm_batch.draw(shader_s)
+
+        # 3. Live Foot-Arc Trajectories & Keyframe Dots
+        if show_traj:
+            traj_data = footwork_solver.get_overlay_trajectories(arm_name)
+            if traj_data:
+                show_keys = bool(getattr(setup, "trajectory_show_keys", True))
+                win_f = int(getattr(setup, "trajectory_window_frames", 60))
+                cur_f = int(scene.frame_current) if win_f > 0 else 0
+                traj_key = (arm_name, rev, show_keys, win_f, cur_f, left_col, right_col)
+                t_batches = _TRAJ_BATCH_CACHE.get(traj_key)
+                shader_u = gpu.shader.from_builtin("UNIFORM_COLOR")
+                if t_batches is None:
+                    if len(_TRAJ_BATCH_CACHE) > 24:
+                        _TRAJ_BATCH_CACHE.clear()
+                    line_batches: list[tuple[tuple, object]] = []
+                    smooth_dots: list[tuple[float, float, float]] = []
+                    vector_dots: list[tuple[float, float, float]] = []
+                    neutral_arc = (0.85, 0.95, 0.35, 0.9)
+                    for _fn, td in traj_data.items():
+                        pts_f = td["points"]
+                        frames_f = td["frames"]
+                        n_p = len(pts_f)
+                        if n_p < 2:
+                            continue
+                        side = td.get("side", "")
+                        col = left_col if side == "L" else (right_col if side == "R" else neutral_arc)
+                        kf_set = td.get("key_frames", set())
+                        vf_set = td.get("vector_frames", set())
+                        seg_pts: list[tuple[float, float, float]] = []
+                        for i in range(n_p):
+                            fi = frames_f[i]
+                            if win_f > 0 and abs(fi - cur_f) > win_f:
+                                continue
+                            if i + 1 < n_p and (win_f <= 0 or abs(frames_f[i + 1] - cur_f) <= win_f):
+                                seg_pts.append(pts_f[i])
+                                seg_pts.append(pts_f[i + 1])
+                            if show_keys and fi in kf_set:
+                                if fi in vf_set:
+                                    vector_dots.append(pts_f[i])
+                                else:
+                                    smooth_dots.append(pts_f[i])
+                        if seg_pts:
+                            line_batches.append(
+                                (col, batch_for_shader(shader_u, "LINES", {"pos": seg_pts}))
+                            )
+                    t_batches = {
+                        "lines": line_batches,
+                        "smooth": batch_for_shader(shader_u, "POINTS", {"pos": smooth_dots})
+                        if smooth_dots
+                        else None,
+                        "vector": batch_for_shader(shader_u, "POINTS", {"pos": vector_dots})
+                        if vector_dots
+                        else None,
+                    }
+                    _TRAJ_BATCH_CACHE[traj_key] = t_batches
+
+                shader_u.bind()
+                gpu.state.line_width_set(2.2)
+                for col, lb in t_batches["lines"]:
+                    shader_u.uniform_float("color", col)
+                    lb.draw(shader_u)
+                if show_keys:
+                    gpu.state.point_size_set(6.0)
+                    if t_batches["smooth"] is not None:
+                        shader_u.uniform_float("color", (0.25, 1.0, 0.55, 0.95))
+                        t_batches["smooth"].draw(shader_u)
+                    if t_batches["vector"] is not None:
+                        gpu.state.point_size_set(7.5)
+                        shader_u.uniform_float("color", (1.0, 1.0, 1.0, 1.0))
+                        t_batches["vector"].draw(shader_u)
+
+        # 4. Interactive click-to-place reticle preview
+        if preview_pt is not None:
+            shader_u = gpu.shader.from_builtin("UNIFORM_COLOR")
+            pv = Vector(preview_pt) + Vector((0.0, 0.0, 0.05))
+            r = 0.22
+            cross = [
+                pv - Vector((r, 0.0, 0.0)),
+                pv + Vector((r, 0.0, 0.0)),
+                pv - Vector((0.0, r, 0.0)),
+                pv + Vector((0.0, r, 0.0)),
+                pv,
+                pv + Vector((0.0, 0.0, 0.5)),
+            ]
+            b_prev = batch_for_shader(shader_u, "LINES", {"pos": cross})
+            gpu.state.line_width_set(3.0)
+            shader_u.bind()
+            shader_u.uniform_float("color", (1.0, 0.96, 0.22, 1.0))
+            b_prev.draw(shader_u)
     finally:
+        gpu.state.point_size_set(1.0)
         gpu.state.line_width_set(1.0)
         gpu.state.blend_set("NONE")
 
@@ -615,6 +812,14 @@ def unregister() -> None:
     _CROWD_PENDING_QUEUE.clear()
     _REGEN_GAIT_QUEUE.clear()
     _OVERLAY_BATCH_CACHE.clear()
+    _HEATMAP_BATCH_CACHE.clear()
+    _TRAJ_BATCH_CACHE.clear()
+    try:
+        from . import viewport_gizmos
+
+        viewport_gizmos.clear_gizmo_caches()
+    except Exception:
+        pass
     _SUPPRESS_DEPTH = 0
     _IS_SOLVING = False
 

@@ -1,0 +1,5 @@
+{
+  "name": "FootWork Walk Path Studio",
+  "description": "Interactive companion studio, real-time procedural gait kinematic previewer, JSON preset builder, and extension package hub for FootWork Walk Path v2.1.0 (Blender 5.0-5.3).",
+  "requestFramePermissions": []
+}

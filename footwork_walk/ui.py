@@ -61,13 +61,14 @@ class FOOTWORK_UL_foot_list(bpy.types.UIList):
 
 
 class FOOTWORK_UL_event_list(bpy.types.UIList):
-    """List of Pause, Speed, Gait, and Facing events placed along the walk path."""
+    """List of Pause, Speed, Gait, Facing, and Jump events placed along the walk path."""
 
     _ICONS = {
         "PAUSE": "PAUSE",
         "SPEED": "DRIVER_DISTANCE",
         "GAIT": "POSE_HLT",
         "FACING": "ORIENTATION_LOCAL",
+        "JUMP": "IPO_BOUNCE",
     }
 
     def draw_item(
@@ -88,6 +89,8 @@ class FOOTWORK_UL_event_list(bpy.types.UIList):
             detail = f"Speed {item.speed_multiplier:.2f}x"
         elif item.event_type == "GAIT":
             detail = item.gait_action.name if item.gait == "CUSTOM_ACTION" and item.gait_action else item.gait
+        elif item.event_type == "JUMP":
+            detail = f"Jump {item.jump_height:.2f}m"
         else:
             detail = f"{item.facing_angle:.0f}deg" if item.facing_mode == "CUSTOM" else item.facing_mode
         title = item.label or detail
@@ -125,11 +128,11 @@ class FOOTWORK_PT_main(bpy.types.Panel):
         if rust_backend.is_available():
             if setup is not None and setup.last_step_count > 0:
                 eng_row.label(
-                    text=f"Rust Native v2.1 • {setup.last_solve_ms:.2f} ms",
+                    text=f"Rust Native v2.3 • {setup.last_solve_ms:.2f} ms",
                     icon="LIGHT_SUN",
                 )
             else:
-                eng_row.label(text="Rust Native Engine v2.1 Active", icon="LIGHT_SUN")
+                eng_row.label(text="Rust Native Engine v2.3 Active", icon="LIGHT_SUN")
         else:
             eng_row.label(text="Python Fallback Solver", icon="INFO")
 
@@ -246,6 +249,18 @@ class FOOTWORK_PT_main(bpy.types.Panel):
             p_row2.operator("footwork.flatten_path", text="Flatten", icon="SNAP_GRID")
             p_row2.operator("footwork.align_path_to_rig", text="Align", icon="ORIENTATION_CURSOR")
 
+        # One-click Path Shape Presets
+        if setup.armature_object is not None:
+            sh_row = layout.row(align=True)
+            for sh_id, sh_lbl in (
+                ("S_CURVE", "S-Curve"),
+                ("CIRCLE_LOOP", "Circle"),
+                ("FIGURE_8", "Fig-8"),
+                ("STAIRS_RAMP", "Ramp"),
+            ):
+                op_sh = sh_row.operator("footwork.create_path_shape", text=sh_lbl)
+                op_sh.shape = sh_id
+
         # Status & metrics box
         box = layout.box()
         box.label(text=setup.status_message or "Ready", icon="CHECKMARK")
@@ -308,6 +323,28 @@ class FOOTWORK_PT_rig_bones(bpy.types.Panel):
         row2 = layout.row(align=True)
         row2.operator("footwork.assign_from_selection", text="From Selection", icon="RESTRICT_SELECT_OFF")
         row2.operator("footwork.auto_detect_rig", text="Auto-Detect", icon="VIEWZOOM")
+        layout.operator("footwork.select_mapped_bones", text="Select Mapped Bones", icon="BONE_DATA")
+
+        ub_box = layout.box()
+        ub_box.label(text="Upper-Body, Arm & Pole Controls", icon="POSE_HLT")
+        ub_box.use_property_split = True
+        ub_box.use_property_decorate = False
+        body_slots = (
+            ("spine_bone", "Spine / Chest"),
+            ("neck_bone", "Neck"),
+            ("head_bone", "Head"),
+            ("shoulder_l_bone", "Shoulder L"),
+            ("shoulder_r_bone", "Shoulder R"),
+            ("arm_l_bone", "Arm L"),
+            ("arm_r_bone", "Arm R"),
+            ("pole_l_bone", "Knee Pole L"),
+            ("pole_r_bone", "Knee Pole R"),
+        )
+        for prop_id, lbl in body_slots:
+            if arm is not None and arm.data is not None:
+                ub_box.prop_search(setup, prop_id, arm.data, "bones", text=lbl)
+            else:
+                ub_box.prop(setup, prop_id, text=lbl)
 
 
 class FOOTWORK_PT_gait(bpy.types.Panel):
@@ -405,16 +442,209 @@ class FOOTWORK_PT_live_adjustments(bpy.types.Panel):
 
         row_tm = layout.row(align=True)
         row_tm.prop(setup, "treadmill_preview", toggle=True, icon="PLAY")
-        row_tm.operator("footwork.reset_live_adjustments", text="Reset", icon="LOOP_BACK")
+        row_tm.operator("footwork.reset_live_adjustments", text="Reset All", icon="LOOP_BACK")
 
-        layout.prop(setup, "stride_scale_live")
-        layout.prop(setup, "step_height_scale_live")
-        layout.prop(setup, "foot_z_offset")
-        layout.prop(setup, "hip_height_offset")
-        layout.prop(setup, "gait_asymmetry")
-        layout.prop(setup, "organic_noise")
+        b_gait = layout.box()
+        b_gait.label(text="Gait & Ground (Zero-Slide)", icon="ANIM")
+        b_gait.use_property_split = True
+        b_gait.use_property_decorate = False
+        b_gait.prop(setup, "stride_scale_live")
+        b_gait.prop(setup, "step_height_scale_live")
+        b_gait.prop(setup, "foot_z_offset")
+        b_gait.prop(setup, "hip_height_offset")
+        b_gait.prop(setup, "gait_asymmetry")
+        b_gait.prop(setup, "organic_noise")
         if setup.organic_noise > 1e-4:
-            layout.prop(setup, "organic_seed")
+            b_gait.prop(setup, "organic_seed")
+
+        b_pel = layout.box()
+        b_pel.label(text="Pelvis & Spine", icon="ARMATURE_DATA")
+        b_pel.use_property_split = True
+        b_pel.use_property_decorate = False
+        b_pel.prop(setup, "hip_bob_scale_live")
+        b_pel.prop(setup, "hip_sway_scale_live")
+        b_pel.prop(setup, "spine_pitch_offset_deg")
+        b_pel.prop(setup, "spine_roll_offset_deg")
+        b_pel.prop(setup, "spine_yaw_offset_deg")
+        b_pel.prop(setup, "breathing_amount")
+
+        b_head = layout.box()
+        b_head.label(text="Head & Neck", icon="USER")
+        b_head.use_property_split = True
+        b_head.use_property_decorate = False
+        b_head.prop(setup, "head_pitch_offset_deg")
+        b_head.prop(setup, "head_yaw_offset_deg")
+        b_head.prop(setup, "head_tilt_offset_deg")
+        b_head.prop(setup, "head_stabilize")
+
+        b_limbs = layout.box()
+        b_limbs.label(text="Shoulders, Arms, Knees & Feet", icon="BONE_DATA")
+        b_limbs.use_property_split = True
+        b_limbs.use_property_decorate = False
+        b_limbs.prop(setup, "shoulder_shrug_deg")
+        b_limbs.prop(setup, "arm_swing_scale_live")
+        b_limbs.prop(setup, "wrist_relax_deg")
+        b_limbs.prop(setup, "knee_out_offset")
+        b_limbs.prop(setup, "foot_roll_scale_live")
+        b_limbs.prop(setup, "foot_pitch_offset_deg")
+
+
+class FOOTWORK_PT_motion_realism(bpy.types.Panel):
+    """Secondary spring overlap, smart start/stop/pivot transitions, and upper-body pose layering."""
+
+    bl_label = "Motion Realism & Overlays"
+    bl_idname = "FOOTWORK_PT_motion_realism"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FootWork"
+    bl_parent_id = "FOOTWORK_PT_main"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return properties.get_active_setup(context.scene) is not None
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        setup = properties.get_active_setup(context.scene)
+        if setup is None:
+            return
+        arm = setup.armature_object
+
+        # 1. Secondary Overlap & Inertia (Spring/Drag Physics)
+        b_ov = layout.box()
+        b_ov.use_property_split = True
+        b_ov.use_property_decorate = False
+        b_ov.prop(setup, "enable_secondary_overlap", icon="MOD_SOFT")
+        if setup.enable_secondary_overlap:
+            b_ov.prop(setup, "overlap_strength")
+            b_ov.prop(setup, "overlap_damping")
+            b_ov.prop(setup, "overlap_stiffness")
+            b_ov.prop(setup, "overlap_delay_frames")
+            if arm is not None and arm.data is not None:
+                b_ov.prop_search(setup, "overlap_prop_bone", arm.data, "bones", text="Tail / Prop Bone")
+            else:
+                b_ov.prop(setup, "overlap_prop_bone", text="Tail / Prop Bone")
+
+        # 2. Dedicated Start / Stop / Pivot Transitions
+        b_tr = layout.box()
+        b_tr.use_property_split = True
+        b_tr.use_property_decorate = False
+        b_tr.prop(setup, "enable_smart_transitions", icon="IPO_EASE_IN_OUT")
+        if setup.enable_smart_transitions:
+            b_tr.prop(setup, "transition_start_frames")
+            b_tr.prop(setup, "transition_stop_frames")
+            b_tr.prop(setup, "pivot_turn_anticipation")
+            b_tr.prop(setup, "start_transition_action")
+            b_tr.prop(setup, "stop_transition_action")
+            b_tr.prop(setup, "pivot_turn_action")
+
+        # 3. Upper-Body Pose & Cycle Layering
+        b_ub = layout.box()
+        b_ub.label(text="Upper-Body Pose Layering (Zero-Slide)", icon="ARMATURE_DATA")
+        b_ub.use_property_split = True
+        b_ub.use_property_decorate = False
+        b_ub.prop(setup, "upper_body_overlay")
+        if setup.upper_body_overlay != "NONE":
+            b_ub.prop(setup, "upper_body_overlay_blend")
+            if setup.upper_body_overlay in {"WAVE_GREET", "FLASHLIGHT"}:
+                b_ub.prop(setup, "upper_body_wave_speed")
+            if setup.upper_body_overlay == "CUSTOM_UPPER":
+                b_ub.prop(setup, "upper_body_overlay_action")
+
+
+class FOOTWORK_PT_viewport_tools(bpy.types.Panel):
+    """Interactive 3D path event gizmos, speed/slope/curvature heatmaps, and live foot-arc trajectories."""
+
+    bl_label = "Viewport Gizmos, Heatmap & Arcs"
+    bl_idname = "FOOTWORK_PT_viewport_tools"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FootWork"
+    bl_parent_id = "FOOTWORK_PT_main"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return properties.get_active_setup(context.scene) is not None
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        setup = properties.get_active_setup(context.scene)
+        if setup is None:
+            return
+
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        row_g = layout.row(align=True)
+        row_g.prop(setup, "show_event_gizmos", toggle=True, icon="GIZMO")
+        row_g.prop(setup, "show_footstep_overlay", toggle=True, icon="HIDE_OFF")
+
+        layout.prop(setup, "path_heatmap_mode")
+
+        b_tr = layout.box()
+        b_tr.use_property_split = True
+        b_tr.use_property_decorate = False
+        b_tr.prop(setup, "show_foot_trajectories", icon="CURVE_BEZCURVE")
+        if setup.show_foot_trajectories:
+            b_tr.prop(setup, "trajectory_show_keys")
+            b_tr.prop(setup, "trajectory_window_frames")
+
+        row_pl = layout.row(align=True)
+        op_pl = row_pl.operator(
+            "footwork.place_event_on_path",
+            text="Click to Place Event on Path (3D)",
+            icon="EYEDROPPER",
+        )
+        op_pl.event_type = "JUMP"
+
+
+class FOOTWORK_PT_keyframes(bpy.types.Panel):
+    """Clean keyframe generation, Bezier handle types, smoothing, mirroring, and take snapshots."""
+
+    bl_label = "Clean Keyframes & Handle Types"
+    bl_idname = "FOOTWORK_PT_keyframes"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FootWork"
+    bl_parent_id = "FOOTWORK_PT_main"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return properties.get_active_setup(context.scene) is not None
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        setup = properties.get_active_setup(context.scene)
+        if setup is None:
+            return
+
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(setup, "keyframe_mode")
+        layout.prop(setup, "keyframe_interpolation")
+        if setup.keyframe_interpolation == "BEZIER":
+            layout.prop(setup, "keyframe_handle_type")
+            layout.prop(setup, "smart_contact_handles")
+        layout.prop(setup, "clean_preserve_extrema")
+        layout.prop(setup, "keyframe_clean_tolerance")
+        if setup.keyframe_mode == "STEPPED_KEYPOSES":
+            layout.prop(setup, "keyframe_pose_step")
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.scale_y = 1.2
+        col.operator(
+            "footwork.clean_keyframes",
+            text="Generate Clean Keyframes",
+            icon="KEYFRAME_HLT",
+        )
+        row_h = col.row(align=True)
+        row_h.operator("footwork.set_handle_types", text="Apply Handles", icon="HANDLE_AUTO")
+        row_h.operator("footwork.smooth_fcurves", text="Smooth Body", icon="SMOOTHCURVE")
+        row_t = col.row(align=True)
+        row_t.operator("footwork.mirror_walk_action", text="Mirror L/R", icon="MOD_MIRROR")
+        row_t.operator("footwork.snapshot_solved_action", text="Snapshot Take", icon="DUPLICATE")
 
 
 class FOOTWORK_PT_path_solving(bpy.types.Panel):
@@ -529,7 +759,7 @@ class FOOTWORK_PT_speed_events(bpy.types.Panel):
         layout.prop(setup, "end_offset")
 
         layout.separator()
-        layout.label(text="Path Events (Pause / Speed / Gait / Facing):", icon="MARKER_HLT")
+        layout.label(text="Path Events (Pause / Speed / Gait / Facing / Jump):", icon="MARKER_HLT")
 
         row = layout.row()
         row.template_list(
@@ -556,11 +786,20 @@ class FOOTWORK_PT_speed_events(bpy.types.Panel):
             ("PAUSE", "Pause", "PAUSE"),
             ("SPEED", "Speed", "DRIVER_DISTANCE"),
             ("GAIT", "Gait", "POSE_HLT"),
-            ("FACING", "Facing", "ORIENTATION_LOCAL"),
+            ("FACING", "Face", "ORIENTATION_LOCAL"),
+            ("JUMP", "Jump", "IPO_BOUNCE"),
         ):
             op = row_add.operator("footwork.add_path_event", text=lbl, icon=ic)
             op.event_type = ev_t
             op.at_playhead = True
+
+        row_3d = layout.row(align=True)
+        op_p3d = row_3d.operator(
+            "footwork.place_event_on_path",
+            text="Place Event on 3D Curve",
+            icon="GIZMO",
+        )
+        op_p3d.event_type = "JUMP"
 
         if len(setup.path_events) > 0:
             idx = max(0, min(setup.active_event_index, len(setup.path_events) - 1))
@@ -586,6 +825,12 @@ class FOOTWORK_PT_speed_events(bpy.types.Panel):
                 if ev.facing_mode == "CUSTOM":
                     box.prop(ev, "facing_angle")
                 box.prop(ev, "blend_distance")
+            elif ev.event_type == "JUMP":
+                box.prop(ev, "jump_height")
+                box.prop(ev, "jump_distance")
+                box.prop(ev, "jump_anticipation_frames")
+                box.prop(ev, "jump_landing_frames")
+                box.prop(ev, "jump_tuck")
 
 
 class FOOTWORK_PT_facing_turns(bpy.types.Panel):
@@ -814,6 +1059,9 @@ CLASSES = (
     FOOTWORK_PT_rig_bones,
     FOOTWORK_PT_gait,
     FOOTWORK_PT_live_adjustments,
+    FOOTWORK_PT_motion_realism,
+    FOOTWORK_PT_viewport_tools,
+    FOOTWORK_PT_keyframes,
     FOOTWORK_PT_path_solving,
     FOOTWORK_PT_speed_events,
     FOOTWORK_PT_facing_turns,

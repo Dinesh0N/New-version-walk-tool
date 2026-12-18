@@ -17,16 +17,27 @@ _GAIT_PARAMS = {
     "BIPED_WALK": {"duty": 0.60, "pitch_amp": 0.14, "stride_mul": 1.00, "lift_mul": 1.00},
     "BIPED_STROLL": {"duty": 0.65, "pitch_amp": 0.10, "stride_mul": 0.84, "lift_mul": 0.72},
     "HUMAN_STRUT": {"duty": 0.58, "pitch_amp": 0.16, "stride_mul": 1.08, "lift_mul": 1.05},
+    "BIPED_CATWALK": {"duty": 0.60, "pitch_amp": 0.15, "stride_mul": 1.04, "lift_mul": 0.92},
+    "BIPED_SWAGGER": {"duty": 0.62, "pitch_amp": 0.14, "stride_mul": 1.06, "lift_mul": 1.05},
+    "BIPED_HEROIC": {"duty": 0.59, "pitch_amp": 0.16, "stride_mul": 1.14, "lift_mul": 1.12},
     "BIPED_MARCH": {"duty": 0.56, "pitch_amp": 0.18, "stride_mul": 1.05, "lift_mul": 1.45},
     "BIPED_LIMP": {"duty": 0.68, "pitch_amp": 0.10, "stride_mul": 0.78, "lift_mul": 0.75},
     "BIPED_TIRED": {"duty": 0.70, "pitch_amp": 0.06, "stride_mul": 0.74, "lift_mul": 0.55},
+    "BIPED_ELDERLY": {"duty": 0.76, "pitch_amp": 0.05, "stride_mul": 0.62, "lift_mul": 0.42},
+    "BIPED_ZOMBIE": {"duty": 0.74, "pitch_amp": 0.04, "stride_mul": 0.70, "lift_mul": 0.48},
+    "BIPED_SKIP": {"duty": 0.42, "pitch_amp": 0.20, "stride_mul": 1.18, "lift_mul": 1.70},
+    "BIPED_JOG": {"duty": 0.44, "pitch_amp": 0.19, "stride_mul": 1.22, "lift_mul": 1.38},
     "BIPED_RUN": {"duty": 0.36, "pitch_amp": 0.22, "stride_mul": 1.38, "lift_mul": 1.55},
     "BIPED_SPRINT": {"duty": 0.28, "pitch_amp": 0.26, "stride_mul": 1.58, "lift_mul": 1.80},
     "BIPED_SNEAK": {"duty": 0.72, "pitch_amp": 0.08, "stride_mul": 0.80, "lift_mul": 0.75},
+    "BIPED_CROUCH_WALK": {"duty": 0.68, "pitch_amp": 0.08, "stride_mul": 0.80, "lift_mul": 0.72},
+    "BIPED_IDLE_BREATHE": {"duty": 0.99, "pitch_amp": 0.0, "stride_mul": 0.0, "lift_mul": 0.0},
     "QUAD_WALK": {"duty": 0.72, "pitch_amp": 0.12, "stride_mul": 1.00, "lift_mul": 1.00},
+    "QUAD_PACE": {"duty": 0.56, "pitch_amp": 0.14, "stride_mul": 1.12, "lift_mul": 1.10},
     "QUAD_TROT": {"duty": 0.46, "pitch_amp": 0.18, "stride_mul": 1.20, "lift_mul": 1.30},
     "QUAD_CANTER": {"duty": 0.44, "pitch_amp": 0.20, "stride_mul": 1.32, "lift_mul": 1.45},
     "QUAD_GALLOP": {"duty": 0.34, "pitch_amp": 0.24, "stride_mul": 1.58, "lift_mul": 1.70},
+    "QUAD_BOUND": {"duty": 0.36, "pitch_amp": 0.25, "stride_mul": 1.52, "lift_mul": 1.85},
     "MULTI_ALT": {"duty": 0.58, "pitch_amp": 0.10, "stride_mul": 1.00, "lift_mul": 1.00},
 }
 
@@ -68,7 +79,7 @@ def compute_foot_phases(
 
     phases = [0.0] * n
 
-    if preset in ("QUAD_WALK", "QUAD_TROT", "QUAD_CANTER", "QUAD_GALLOP") and n == 4:
+    if preset in ("QUAD_WALK", "QUAD_PACE", "QUAD_TROT", "QUAD_CANTER", "QUAD_GALLOP", "QUAD_BOUND") and n == 4:
         front_pair = sorted(
             indexed[:2], key=lambda item: float(item[1].bone.head_local.dot(right))
         )
@@ -83,6 +94,12 @@ def compute_foot_phases(
             phases[fl_idx] = 0.25
             phases[rr_idx] = 0.50
             phases[fr_idx] = 0.75
+        elif preset == "QUAD_PACE":
+            # 2-beat lateral amble/pace: (FL + RL) vs (FR + RR)
+            phases[fl_idx] = 0.00
+            phases[rl_idx] = 0.04
+            phases[fr_idx] = 0.50
+            phases[rr_idx] = 0.54
         elif preset == "QUAD_TROT":
             # 2-beat diagonal trot: (FL + RR) vs (FR + RL)
             phases[fl_idx] = 0.00
@@ -95,6 +112,12 @@ def compute_foot_phases(
             phases[rr_idx] = 0.28
             phases[fl_idx] = 0.28
             phases[fr_idx] = 0.62
+        elif preset == "QUAD_BOUND":
+            # 2-beat front-pair vs rear-pair bounding leap
+            phases[fl_idx] = 0.00
+            phases[fr_idx] = 0.05
+            phases[rl_idx] = 0.50
+            phases[rr_idx] = 0.55
         else:
             # 4-beat fast rotary/transverse suspension gallop
             phases[rl_idx] = 0.00
@@ -107,18 +130,34 @@ def compute_foot_phases(
         "BIPED_WALK",
         "BIPED_STROLL",
         "HUMAN_STRUT",
+        "BIPED_CATWALK",
+        "BIPED_SWAGGER",
+        "BIPED_HEROIC",
         "BIPED_MARCH",
         "BIPED_LIMP",
         "BIPED_TIRED",
+        "BIPED_ELDERLY",
+        "BIPED_ZOMBIE",
+        "BIPED_SKIP",
+        "BIPED_JOG",
         "BIPED_RUN",
         "BIPED_SPRINT",
         "BIPED_SNEAK",
+        "BIPED_CROUCH_WALK",
+        "BIPED_IDLE_BREATHE",
     ) and n == 2:
         pair = sorted(
             indexed, key=lambda item: float(item[1].bone.head_local.dot(right))
         )
         phases[pair[0][0]] = 0.0
-        phases[pair[1][0]] = 0.38 if preset == "BIPED_LIMP" else 0.5
+        if preset == "BIPED_LIMP":
+            phases[pair[1][0]] = 0.38
+        elif preset == "BIPED_ZOMBIE":
+            phases[pair[1][0]] = 0.34
+        elif preset == "BIPED_SKIP":
+            phases[pair[1][0]] = 0.46
+        else:
+            phases[pair[1][0]] = 0.5
         return phases
 
     # Multi-legged alternating wave/tripod gait grouped front-to-back in L/R pairs
@@ -288,14 +327,15 @@ def generate_procedural_walk_action(
     cycle_frames = max(8, int(setup.cycle_frames))
     frames = [float(1 + k) for k in range(cycle_frames + 1)]
     # Preserve exact user stride/step_h on classic presets & AUTO; apply preset scaling on new presets
-    apply_preset_mul = preset in (
-        "BIPED_STROLL",
-        "BIPED_MARCH",
-        "BIPED_LIMP",
-        "BIPED_TIRED",
-        "BIPED_SPRINT",
-        "QUAD_CANTER",
-        "QUAD_GALLOP",
+    apply_preset_mul = preset not in (
+        "AUTO",
+        "BIPED_WALK",
+        "HUMAN_STRUT",
+        "BIPED_RUN",
+        "BIPED_SNEAK",
+        "QUAD_WALK",
+        "QUAD_TROT",
+        "MULTI_ALT",
     )
     stride = float(setup.stride_length) * (params.get("stride_mul", 1.0) if apply_preset_mul else 1.0)
     step_h = float(setup.step_height) * (params.get("lift_mul", 1.0) if apply_preset_mul else 1.0)

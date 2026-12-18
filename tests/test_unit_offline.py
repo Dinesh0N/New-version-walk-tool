@@ -50,10 +50,10 @@ class TestUIAndStaticIntegrity(unittest.TestCase):
                         valid_props.add(stmt.target.id)
         self.assertGreater(len(valid_props), 60, "Expected >=60 properties across PropertyGroups")
 
-        # 2. Collect all bl_idname operators registered in operators.py & path_draw.py
+        # 2. Collect all bl_idname operators registered in operators.py, path_draw.py & viewport_gizmos.py
         valid_ops: set[str] = set()
         registered_classes: set[str] = set()
-        for fname in ("operators.py", "path_draw.py"):
+        for fname in ("operators.py", "path_draw.py", "viewport_gizmos.py"):
             tree = _parse_file(ADDON_DIR / fname)
             cls_to_id: dict[str, str] = {}
             for node in ast.walk(tree):
@@ -138,6 +138,13 @@ class TestUIAndStaticIntegrity(unittest.TestCase):
             ("compat", "ensure_object_action"),
             ("compat", "sync_nla_walk_strip"),
             ("compat", "batch_write_synthesized_bone_arrays"),
+            ("compat", "compute_clean_keyframe_indices"),
+            ("compat", "compute_smart_contact_handle_types"),
+            ("compat", "clean_channelbag_keyframes"),
+            ("compat", "apply_fcurve_handle_types"),
+            ("compat", "smooth_channelbag_fcurves"),
+            ("compat", "mirror_bone_name"),
+            ("compat", "mirror_channelbag_lr"),
             ("library_rigs", "find_armature_from_object"),
             ("library_rigs", "inspect_rig_link_status"),
             ("library_rigs", "ensure_rigify_props_overridable"),
@@ -145,9 +152,23 @@ class TestUIAndStaticIntegrity(unittest.TestCase):
             ("library_rigs", "localize_linked_action"),
             ("library_rigs", "resync_override_rig"),
             ("footwork_solver", "get_overlay_revision"),
+            ("footwork_solver", "get_overlay_heatmap"),
+            ("footwork_solver", "get_overlay_trajectories"),
+            ("footwork_solver", "clear_rig_overlays"),
             ("footwork_solver", "invalidate_cycle_cache"),
             ("footwork_solver", "invalidate_rig_cache"),
             ("footwork_solver", "flush_dirty_source_action"),
+            ("footwork_solver", "_apply_live_rig_bone_controls_bag"),
+            ("footwork_solver", "_finalize_solved_keyframes"),
+            ("motion_plan", "collect_jump_events"),
+            ("motion_plan", "compute_jump_profile"),
+            ("motion_plan", "compute_secondary_overlap_spring"),
+            ("motion_plan", "compute_transition_envelopes"),
+            ("motion_plan", "compute_path_heatmap_samples"),
+            ("viewport_gizmos", "project_point_to_polyline_factor"),
+            ("viewport_gizmos", "project_ray_to_polyline_factor"),
+            ("viewport_gizmos", "FOOTWORK_GGT_path_events"),
+            ("viewport_gizmos", "FOOTWORK_OT_place_event_on_path"),
             ("live_handlers", "invalidate_overlay_cache"),
             ("live_handlers", "tag_view3d_redraw"),
             ("operators", "serialize_setup_preset"),
@@ -155,6 +176,24 @@ class TestUIAndStaticIntegrity(unittest.TestCase):
         ]
         for mod, sym in required_links:
             self.assertIn(sym, mod_defs[mod], f"Missing symbol {mod}.{sym}")
+
+    def test_localize_linked_action_call_arity(self) -> None:
+        """Ensure every call to localize_linked_action passes both (arm_obj, action)."""
+        for py in ADDON_DIR.glob("*.py"):
+            tree = _parse_file(py)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn_name = (
+                        node.func.attr
+                        if isinstance(node.func, ast.Attribute)
+                        else (node.func.id if isinstance(node.func, ast.Name) else "")
+                    )
+                    if fn_name == "localize_linked_action":
+                        self.assertEqual(
+                            len(node.args) + len(node.keywords),
+                            2,
+                            f"localize_linked_action called with wrong arity in {py.name}:{node.lineno}",
+                        )
 
     def test_no_unsafe_scene_objects_select_set(self) -> None:
         """Ensure no addon module iterates scene.objects calling select_set directly."""
@@ -631,24 +670,41 @@ class TestMockBpyBehavior(unittest.TestCase):
     def test_presets_and_json_roundtrip(self) -> None:
         # Test _PRESET_EXPORT_FIELDS + serialize/apply directly without needing numpy
         # Parse preset lists & check all 14 procedural presets + 9 human presets exist
-        proc_src = (ADDON_DIR / "procedural_gait.py").read_text(encoding="utf-8")
-        for preset in (
+        # Verify all 25 presets exist across procedural_gait, gait_library, and properties
+        all_25_presets = (
             "BIPED_WALK",
             "HUMAN_STRUT",
             "BIPED_STROLL",
             "BIPED_MARCH",
+            "BIPED_CATWALK",
+            "BIPED_SWAGGER",
+            "BIPED_HEROIC",
+            "BIPED_ELDERLY",
+            "BIPED_ZOMBIE",
+            "BIPED_SKIP",
             "BIPED_LIMP",
             "BIPED_TIRED",
+            "BIPED_JOG",
             "BIPED_RUN",
             "BIPED_SPRINT",
             "BIPED_SNEAK",
+            "BIPED_CROUCH_WALK",
+            "BIPED_IDLE_BREATHE",
             "QUAD_WALK",
             "QUAD_TROT",
+            "QUAD_PACE",
             "QUAD_CANTER",
             "QUAD_GALLOP",
+            "QUAD_BOUND",
             "MULTI_ALT",
-        ):
+        )
+        proc_src = (ADDON_DIR / "procedural_gait.py").read_text(encoding="utf-8")
+        gait_lib_src = (ADDON_DIR / "gait_library.py").read_text(encoding="utf-8")
+        props_src = (ADDON_DIR / "properties.py").read_text(encoding="utf-8")
+        for preset in all_25_presets:
             self.assertIn(f'"{preset}"', proc_src, f"Missing preset {preset} in procedural_gait.py")
+            self.assertIn(f'"{preset}"', gait_lib_src, f"Missing preset {preset} in gait_library.py")
+            self.assertIn(f'"{preset}"', props_src, f"Missing preset {preset} in properties.py")
 
         rh_src = (ADDON_DIR / "rigify_human.py").read_text(encoding="utf-8")
         for preset in (
@@ -656,11 +712,20 @@ class TestMockBpyBehavior(unittest.TestCase):
             "HUMAN_STRUT",
             "BIPED_STROLL",
             "BIPED_MARCH",
+            "BIPED_CATWALK",
+            "BIPED_SWAGGER",
+            "BIPED_HEROIC",
+            "BIPED_ELDERLY",
+            "BIPED_ZOMBIE",
+            "BIPED_SKIP",
             "BIPED_LIMP",
             "BIPED_TIRED",
+            "BIPED_JOG",
             "BIPED_RUN",
             "BIPED_SPRINT",
             "BIPED_SNEAK",
+            "BIPED_CROUCH_WALK",
+            "BIPED_IDLE_BREATHE",
         ):
             self.assertIn(f'"{preset}"', rh_src, f"Missing human preset {preset} in rigify_human.py")
 
@@ -677,7 +742,7 @@ class TestMockBpyBehavior(unittest.TestCase):
                     if isinstance(t, ast.Name) and t.id == "_PRESET_EXPORT_FIELDS":
                         fields = ast.literal_eval(node.value)
         self.assertIsInstance(fields, tuple)
-        self.assertGreaterEqual(len(fields), 45)
+        self.assertGreaterEqual(len(fields), 65)
         # Every exported field must exist in FootWorkRigSetup!
         prop_tree = _parse_file(ADDON_DIR / "properties.py")
         setup_props = set()
@@ -691,10 +756,272 @@ class TestMockBpyBehavior(unittest.TestCase):
 
         # Round-trip JSON serialization sanity check
         dummy_src = types.SimpleNamespace(**{f: (1.25 if idx % 2 else "TEST") for idx, f in enumerate(fields)})
-        payload = json.dumps({"format": "footwork_preset_v2", "version": "2.1.0", "params": vars(dummy_src)})
+        payload = json.dumps({"format": "footwork_preset_v2", "version": "2.2.0", "params": vars(dummy_src)})
         loaded = json.loads(payload)
         self.assertEqual(len(loaded["params"]), len(fields))
+
+    def test_clean_keyframe_indices_and_smart_contact_handles(self) -> None:
+        """Pure-math unit tests for v2.2.0 clean keyframe reduction & handle-type classification."""
+        from footwork_walk import compat
+
+        # 1. Flat curve collapses to exact endpoints [0, N-1]
+        xs_flat = [float(i) for i in range(1, 41)]
+        ys_flat = [0.25] * 40
+        keep_flat = compat.compute_clean_keyframe_indices(xs_flat, ys_flat, tol=0.002)
+        self.assertEqual(keep_flat, [0, 39])
+
+        # 2. Foot-like curve: flat stance plateau [0..14], swing arc [15..29], flat stance [30..44]
+        xs = [float(i) for i in range(45)]
+        ys = []
+        for i in range(45):
+            if i < 15 or i >= 30:
+                ys.append(0.0)
+            else:
+                u = (i - 14) / 16.0
+                ys.append(0.18 * math.sin(u * math.pi))
+        keep = compat.compute_clean_keyframe_indices(
+            xs, ys, tol=0.005, preserve_extrema=True, preserve_plateaus=True
+        )
+        # Significant reduction while keeping endpoints, plateau edges (14, 30), and swing peak (22)
+        self.assertLess(len(keep), 20)
+        self.assertIn(0, keep)
+        self.assertIn(44, keep)
+        self.assertIn(14, keep)
+        self.assertIn(30, keep)
+        self.assertIn(22, keep)
+
+        # Smart Contact Handles: flat plateau spans get VECTOR, peak gets smooth base handle
+        l_types, r_types = compat.compute_smart_contact_handle_types(
+            xs, ys, keep, base_handle_type="AUTO_CLAMPED", smart_contact_handles=True
+        )
+        self.assertEqual(len(l_types), len(keep))
+        self.assertEqual(len(r_types), len(keep))
+        # First keyframe right handle enters flat stance -> VECTOR
+        self.assertEqual(r_types[0], "VECTOR")
+        # Plateau exit keyframe (index of frame 14) left handle is VECTOR (flat before), right is smooth (swing after)
+        idx_14 = keep.index(14)
+        self.assertEqual(l_types[idx_14], "VECTOR")
+        self.assertEqual(r_types[idx_14], "AUTO_CLAMPED")
+        # Peak keyframe (index of frame 22) has smooth handles on both sides
+        idx_22 = keep.index(22)
+        self.assertEqual((l_types[idx_22], r_types[idx_22]), ("AUTO_CLAMPED", "AUTO_CLAMPED"))
+
+        # Check ALIGNED base handle avoids Blender's VECTOR+ALIGNED incompatibility on boundary
+        l_al, r_al = compat.compute_smart_contact_handle_types(
+            xs, ys, keep, base_handle_type="ALIGNED", smart_contact_handles=True
+        )
+        self.assertEqual(l_al[idx_14], "VECTOR")
+        self.assertEqual(r_al[idx_14], "AUTO_CLAMPED")
+
+        # 3. Stepped key-pose mode keeps endpoints + stride interval + extrema
+        keep_step = compat.compute_clean_keyframe_indices(
+            xs, ys, tol=0.005, preserve_extrema=True, step_interval=5
+        )
+        for must_idx in (0, 5, 10, 15, 20, 22, 25, 30, 35, 40, 44):
+            self.assertIn(must_idx, keep_step)
+
+    def test_mirror_bone_name_and_upper_body_detection(self) -> None:
+        """Verify L/R bone mirroring conventions and upper-body/pole bone auto-detection."""
+        from footwork_walk import compat, rig_analyzer
+
+        self.assertEqual(compat.mirror_bone_name("foot_ik.L"), "foot_ik.R")
+        self.assertEqual(compat.mirror_bone_name("foot_ik.R"), "foot_ik.L")
+        self.assertEqual(compat.mirror_bone_name("upper_arm_fk_L"), "upper_arm_fk_R")
+        self.assertEqual(compat.mirror_bone_name("LeftHand"), "RightHand")
+        self.assertEqual(compat.mirror_bone_name("RightShoulder"), "LeftShoulder")
+        self.assertEqual(compat.mirror_bone_name("torso"), "torso")
+
+        # Mock Rigify-like rig to verify _detect_upper_and_pole_controls
+        class _FakeBone:
+            def __init__(self, name):
+                self.name = name
+                self.parent = None
+                self.children = []
+                self.head_local = sys.modules["mathutils"].Vector((0, 0, 1))
+                self.tail_local = sys.modules["mathutils"].Vector((0, 0, 1.2))
+                self.use_deform = False
+
+        class _FakePB:
+            def __init__(self, name):
+                self.name = name
+                self.bone = _FakeBone(name)
+                self.parent = None
+                self.constraints = []
+                self.lock_location = (False, False, False)
+                self.lock_rotation = (False, False, False)
+
+        class _PBColl(dict):
+            def __iter__(self):
+                return iter(self.values())
+
+        bone_names = [
+            "root",
+            "torso",
+            "chest",
+            "neck",
+            "head",
+            "shoulder.L",
+            "shoulder.R",
+            "upper_arm_fk.L",
+            "upper_arm_fk.R",
+            "thigh_ik_target.L",
+            "thigh_ik_target.R",
+            "foot_ik.L",
+            "foot_ik.R",
+        ]
+        pbs = _PBColl({n: _FakePB(n) for n in bone_names})
+        arm = types.SimpleNamespace(
+            name="RigifyTest",
+            type="ARMATURE",
+            pose=types.SimpleNamespace(bones=pbs),
+            data=types.SimpleNamespace(bones=pbs),
+            matrix_world=sys.modules["mathutils"].Matrix.Identity(4),
+        )
+        res = rig_analyzer._detect_upper_and_pole_controls(
+            arm,
+            pbs["root"],
+            pbs["torso"],
+            [pbs["foot_ik.L"], pbs["foot_ik.R"]],
+            [pbs["thigh_ik_target.L"], pbs["thigh_ik_target.R"]],
+        )
+        self.assertEqual(res["spine"].name, "chest")
+        self.assertEqual(res["neck"].name, "neck")
+        self.assertEqual(res["head"].name, "head")
+        self.assertEqual(res["shoulder_l"].name, "shoulder.L")
+        self.assertEqual(res["shoulder_r"].name, "shoulder.R")
+        self.assertEqual(res["arm_l"].name, "upper_arm_fk.L")
+        self.assertEqual(res["arm_r"].name, "upper_arm_fk.R")
+        self.assertEqual(res["pole_l"].name, "thigh_ik_target.L")
+        self.assertEqual(res["pole_r"].name, "thigh_ik_target.R")
+
+    def test_v23_jump_profile_zero_slide_and_apex(self) -> None:
+        """Verify jump ballistic arc apex height and 0.0mm foot movement during crouch & landing."""
+        from footwork_walk import motion_plan
+
+        n = 120
+        path_len = 10.0
+        dists = [path_len * (i / float(n - 1)) for i in range(n)]
+        mock_setup = types.SimpleNamespace(
+            path_events=[
+                types.SimpleNamespace(
+                    enabled=True,
+                    event_type="JUMP",
+                    path_factor=0.40,
+                    jump_height=0.80,
+                    jump_distance=1.5,
+                    jump_anticipation_frames=6,
+                    jump_landing_frames=8,
+                    jump_tuck=0.45,
+                )
+            ]
+        )
+        jev = motion_plan.collect_jump_events(mock_setup, path_len)
+        self.assertEqual(len(jev), 1)
+        prof = motion_plan.compute_jump_profile(dists, path_len, jev, fps=24.0)
+        self.assertEqual(len(prof["pelvis_dz"]), n)
+        self.assertEqual(len(prof["events_resolved"]), 1)
+        ev_r = prof["events_resolved"][0]
+        i0, i1 = ev_r["f_takeoff"], ev_r["f_land"]
+
+        # 1. Apex reaches target jump height 0.80m
+        self.assertAlmostEqual(max(prof["pelvis_dz"][i0 : i1 + 1]), 0.80, delta=0.04)
+        # 2. Mid-air foot tuck rises higher than pelvis or positively tracks arc
+        self.assertGreater(max(prof["foot_dz"][i0 : i1 + 1]), 0.80)
+        # 3. During anticipation crouch (before i0): pelvis dips < 0 while foot_dz is STRICTLY 0.0!
+        self.assertLess(min(prof["pelvis_dz"][i0 - 6 : i0]), -0.02)
+        for k in range(max(0, i0 - 6), i0):
+            self.assertEqual(prof["foot_dz"][k], 0.0, "Planted feet must NOT move during anticipation crouch!")
+        # 4. During landing compression (after i1): pelvis dips < 0 while foot_dz is STRICTLY 0.0!
+        self.assertLess(min(prof["pelvis_dz"][i1 + 1 : i1 + 9]), -0.02)
+        for k in range(i1 + 1, min(n, i1 + 9)):
+            self.assertEqual(prof["foot_dz"][k], 0.0, "Planted feet must NOT move during landing squash!")
+
+    def test_v23_secondary_overlap_spring_and_transitions(self) -> None:
+        """Verify spring overlap stability, acceleration/turn response, delay & transition envelopes."""
+        from footwork_walk import motion_plan
+
+        n = 120
+        dists = []
+        headings = []
+        d = 0.0
+        for i in range(n):
+            # Accelerate from 0..20, steady walk 20..90 with a sharp 75-deg corner at frame 55, stop 90..119
+            if i < 20:
+                spd = (i / 20.0) * 0.08
+            elif i < 90:
+                spd = 0.08
+            else:
+                spd = max(0.0, (1.0 - (i - 90) / 15.0) * 0.08)
+            d += spd
+            dists.append(d)
+            if i < 50:
+                headings.append(0.0)
+            elif i < 65:
+                headings.append(math.radians(75.0) * ((i - 50) / 15.0))
+            else:
+                headings.append(math.radians(75.0))
+
+        ov = motion_plan.compute_secondary_overlap_spring(
+            dists, headings, fps=24.0, strength=0.85, damping=0.45, stiffness=2.2, delay_frames=2.0
+        )
+        for tier in ("spine", "neck", "head", "arms", "prop"):
+            self.assertIn(tier, ov)
+            for axis in ("pitch", "roll", "yaw"):
+                arr = ov[tier][axis]
+                self.assertEqual(len(arr), n)
+                # Bounded & finite (no numerical explosion)
+                self.assertTrue(all(math.isfinite(v) and abs(v) <= 1.2 for v in arr))
+
+        # Prop bone must react stronger than spine & respond visibly to turn + acceleration
+        max_spine_pitch = max(abs(v) for v in ov["spine"]["pitch"])
+        max_prop_pitch = max(abs(v) for v in ov["prop"]["pitch"])
+        max_head_roll = max(abs(v) for v in ov["head"]["roll"])
+        self.assertGreater(max_spine_pitch, 1e-3)
+        self.assertGreater(max_prop_pitch, max_spine_pitch)
+        self.assertGreater(max_head_roll, 1e-3)
+
+        # Smart transition envelopes detect start, stop, and sharp corner pivot
+        tr = motion_plan.compute_transition_envelopes(
+            dists, headings, fps=24.0, start_frames=14, stop_frames=16, pivot_angle_deg=45.0
+        )
+        self.assertGreater(max(tr["start_w"][:25]), 0.8)
+        self.assertGreater(max(tr["stop_w"][85:]), 0.8)
+        self.assertGreater(max(tr["pivot_w"][45:72]), 0.5)
+
+    def test_v23_heatmap_and_gizmo_polyline_projection(self) -> None:
+        """Verify speed/slope/curvature heatmap colors & 3D curve gizmo point/ray projection."""
+        from footwork_walk import motion_plan, viewport_gizmos
+
+        pts = [(float(i), 0.0, 0.0) for i in range(11)]
+        cum = [float(i) for i in range(11)]
+        speeds = [float(i) * 0.2 for i in range(11)]
+        slopes = [-0.4 + 0.08 * i for i in range(11)]
+        curvs = [0.0, 0.0, 0.1, 0.3, 0.8, 1.2, 0.8, 0.3, 0.1, 0.0, 0.0]
+
+        for mode in ("SPEED", "SLOPE", "CURVATURE"):
+            hp, hc = motion_plan.compute_path_heatmap_samples(pts, speeds, slopes, curvs, mode=mode)
+            self.assertEqual(len(hp), 11)
+            self.assertEqual(len(hc), 11)
+            for rgba in hc:
+                self.assertEqual(len(rgba), 4)
+                self.assertTrue(all(0.0 <= c <= 1.0 for c in rgba))
+
+        # Point projection onto straight 10m X-axis polyline
+        f_mid = viewport_gizmos.project_point_to_polyline_factor((4.5, 2.0, -1.0), pts, cum)
+        self.assertAlmostEqual(f_mid, 0.45, places=5)
+        f_start = viewport_gizmos.project_point_to_polyline_factor((-5.0, 0.0, 0.0), pts, cum)
+        self.assertAlmostEqual(f_start, 0.0, places=5)
+        f_end = viewport_gizmos.project_point_to_polyline_factor((20.0, 0.0, 0.0), pts, cum)
+        self.assertAlmostEqual(f_end, 1.0, places=5)
+
+        # Ray projection from camera above (7.2, 0.0, 10.0) looking straight down (0, 0, -1)
+        f_ray, hit_pt = viewport_gizmos.project_ray_to_polyline_factor(
+            (7.2, 0.0, 10.0), (0.0, 0.0, -1.0), pts, cum
+        )
+        self.assertAlmostEqual(f_ray, 0.72, places=4)
+        self.assertAlmostEqual(hit_pt[0], 7.2, places=4)
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

@@ -470,11 +470,126 @@ def classify_pose_selection(
     return root_pb, foot_pbs, ""
 
 
+def _detect_upper_and_pole_controls(
+    arm_obj: bpy.types.Object,
+    root_pb: Optional[bpy.types.PoseBone],
+    pelvis_pb: Optional[bpy.types.PoseBone],
+    feet: list[bpy.types.PoseBone],
+    poles: list[bpy.types.PoseBone],
+) -> dict:
+    """Detect optional spine/chest, neck, head, shoulders, arms, and L/R knee pole controls."""
+    pbs = arm_obj.pose.bones
+    excluded = {b.name for b in feet}
+    if root_pb is not None:
+        excluded.add(root_pb.name)
+    if pelvis_pb is not None:
+        excluded.add(pelvis_pb.name)
+
+    def _find_exact(names: tuple[str, ...]) -> Optional[bpy.types.PoseBone]:
+        for nm in names:
+            pb = pbs.get(nm)
+            if pb is not None and pb.name not in excluded:
+                return pb
+        return None
+
+    def _find_by_tokens(
+        tokens: tuple[str, ...],
+        side: Optional[str] = None,
+        forbid: tuple[str, ...] = (),
+    ) -> Optional[bpy.types.PoseBone]:
+        for pb in pbs:
+            if pb.name in excluded or _is_helper_name(pb.name):
+                continue
+            b_side = detect_bone_side(pb.name)
+            if side is not None and b_side != side:
+                continue
+            if side is None and b_side is not None:
+                continue
+            low = pb.name.lower()
+            if forbid and any(f in low for f in forbid):
+                continue
+            if any(t in low for t in tokens):
+                return pb
+        return None
+
+    spine_pb = _find_exact(
+        ("chest", "Chest", "spine_fk.002", "spine_fk.001", "c_spine_02.x", "c_spine_01.x", "Spine2", "Spine1", "mixamorig:Spine2", "mixamorig:Spine1", "spine_02", "spine_03")
+    ) or _find_by_tokens(("chest", "upper_body", "spine"), side=None, forbid=("hip", "pelvis", "root"))
+
+    neck_pb = _find_exact(
+        ("neck", "Neck", "c_neck.x", "mixamorig:Neck", "neck_01")
+    ) or _find_by_tokens(("neck",), side=None)
+
+    head_pb = _find_exact(
+        ("head", "Head", "c_head.x", "mixamorig:Head")
+    ) or _find_by_tokens(("head",), side=None, forbid=("eye", "jaw", "ear", "hair", "hat"))
+
+    shoulder_l = _find_exact(
+        ("shoulder.L", "c_shoulder.l", "clavicle_l", "LeftShoulder", "mixamorig:LeftShoulder", "Shoulder_L")
+    ) or _find_by_tokens(("shoulder", "clavicle"), side="L", forbid=("pad", "armor"))
+
+    shoulder_r = _find_exact(
+        ("shoulder.R", "c_shoulder.r", "clavicle_r", "RightShoulder", "mixamorig:RightShoulder", "Shoulder_R")
+    ) or _find_by_tokens(("shoulder", "clavicle"), side="R", forbid=("pad", "armor"))
+
+    arm_l = _find_exact(
+        ("upper_arm_fk.L", "hand_ik.L", "c_arm_fk.l", "c_hand_ik.l", "LeftArm", "mixamorig:LeftArm", "upperarm_l")
+    ) or _find_by_tokens(("upper_arm", "upperarm", "arm_fk", "hand_ik", "arm"), side="L", forbid=("fore", "lower", "parent", "tweak", "pole"))
+
+    arm_r = _find_exact(
+        ("upper_arm_fk.R", "hand_ik.R", "c_arm_fk.r", "c_hand_ik.r", "RightArm", "mixamorig:RightArm", "upperarm_r")
+    ) or _find_by_tokens(("upper_arm", "upperarm", "arm_fk", "hand_ik", "arm"), side="R", forbid=("fore", "lower", "parent", "tweak", "pole"))
+
+    pole_l = None
+    pole_r = None
+    for pp in poles:
+        sd = detect_bone_side(pp.name)
+        if sd == "L" and pole_l is None:
+            pole_l = pp
+        elif sd == "R" and pole_r is None:
+            pole_r = pp
+    if pole_l is None:
+        pole_l = _find_exact(
+            ("thigh_ik_target.L", "c_leg_pole.l", "pole_knee.L", "knee_pole.L", "Knee_L", "Pole.L")
+        ) or _find_by_tokens(("knee", "leg_pole", "thigh_ik_target", "pole"), side="L", forbid=("arm", "elbow", "hand"))
+    if pole_r is None:
+        pole_r = _find_exact(
+            ("thigh_ik_target.R", "c_leg_pole.r", "pole_knee.R", "knee_pole.R", "Knee_R", "Pole.R")
+        ) or _find_by_tokens(("knee", "leg_pole", "thigh_ik_target", "pole"), side="R", forbid=("arm", "elbow", "hand"))
+
+    return {
+        "spine": spine_pb,
+        "neck": neck_pb,
+        "head": head_pb,
+        "shoulder_l": shoulder_l,
+        "shoulder_r": shoulder_r,
+        "arm_l": arm_l,
+        "arm_r": arm_r,
+        "pole_l": pole_l,
+        "pole_r": pole_r,
+    }
+
+
 def auto_detect_rig_controls(arm_obj: bpy.types.Object) -> dict:
-    """Structurally inspect ``arm_obj`` to locate root, pelvis, IK feet, and pole bones."""
+    """Structurally inspect ``arm_obj`` to locate root, pelvis, IK feet, poles, and upper-body bones."""
     bones = list(arm_obj.data.bones)
     if not bones:
-        return {"root": None, "pelvis": None, "feet": [], "poles": [], "ik_chains": {}}
+        return {
+            "root": None,
+            "pelvis": None,
+            "feet": [],
+            "poles": [],
+            "ik_chains": {},
+            "spine": None,
+            "neck": None,
+            "head": None,
+            "shoulder_l": None,
+            "shoulder_r": None,
+            "arm_l": None,
+            "arm_r": None,
+            "pole_l": None,
+            "pole_r": None,
+        }
 
     # Fast deterministic path for generated Rigify Human rigs
     if is_rigify_human_rig(arm_obj):
@@ -498,12 +613,14 @@ def auto_detect_rig_controls(arm_obj: bpy.types.Object) -> dict:
                 ik_chains[f"foot_ik.{side}"] = chain
         fwd = detect_forward_axis_armature(arm_obj, root_pb, feet, "AUTO")
         feet = sort_feet_by_layout(arm_obj, feet, fwd)
+        extra = _detect_upper_and_pole_controls(arm_obj, root_pb, pelvis_pb, feet, poles)
         return {
             "root": root_pb,
             "pelvis": pelvis_pb,
             "feet": feet,
             "poles": poles,
             "ik_chains": ik_chains,
+            **extra,
         }
 
     z_vals = [b.head_local.z for b in bones] + [b.tail_local.z for b in bones]
@@ -623,6 +740,7 @@ def auto_detect_rig_controls(arm_obj: bpy.types.Object) -> dict:
 
     fwd = detect_forward_axis_armature(arm_obj, root_pb, feet, "AUTO")
     feet = sort_feet_by_layout(arm_obj, feet, fwd)
+    extra = _detect_upper_and_pole_controls(arm_obj, root_pb, pelvis_pb, feet, poles)
 
     return {
         "root": root_pb,
@@ -630,4 +748,5 @@ def auto_detect_rig_controls(arm_obj: bpy.types.Object) -> dict:
         "feet": feet,
         "poles": poles,
         "ik_chains": ik_chains,
+        **extra,
     }

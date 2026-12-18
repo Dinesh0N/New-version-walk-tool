@@ -204,6 +204,188 @@ _HUMAN_PRESETS = {
         "r_phase": 0.50,
         "limp_hip_dip": 0.0,
     },
+    "BIPED_CATWALK": {
+        "duty": 0.60,
+        "stride_scale": 1.04,
+        "lift_scale": 0.92,
+        "bob": 0.022,
+        "sway": 0.048,
+        "lean_deg": -0.5,
+        "hip_tilt_deg": 8.5,
+        "hip_twist_deg": 11.0,
+        "chest_twist_deg": 9.5,
+        "arm_swing_deg": 15.0,
+        "elbow_base_deg": 10.0,
+        "elbow_dyn_deg": 8.0,
+        "heel_strike_deg": 12.0,
+        "heel_peel_deg": 28.0,
+        "crouch_floor": 0.015,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "step_width_bias": -0.065,
+    },
+    "BIPED_SWAGGER": {
+        "duty": 0.62,
+        "stride_scale": 1.06,
+        "lift_scale": 1.05,
+        "bob": 0.044,
+        "sway": 0.042,
+        "lean_deg": -1.5,
+        "hip_tilt_deg": 6.0,
+        "hip_twist_deg": 9.5,
+        "chest_twist_deg": 11.0,
+        "arm_swing_deg": 27.0,
+        "elbow_base_deg": 26.0,
+        "elbow_dyn_deg": 16.0,
+        "heel_strike_deg": 15.0,
+        "heel_peel_deg": 22.0,
+        "crouch_floor": 0.035,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "step_width_bias": 0.032,
+        "arm_spread_bias": 5.5,
+    },
+    "BIPED_HEROIC": {
+        "duty": 0.59,
+        "stride_scale": 1.14,
+        "lift_scale": 1.12,
+        "bob": 0.026,
+        "sway": 0.022,
+        "lean_deg": -2.0,
+        "hip_tilt_deg": 3.5,
+        "hip_twist_deg": 6.0,
+        "chest_twist_deg": 8.5,
+        "arm_swing_deg": 22.0,
+        "elbow_base_deg": 20.0,
+        "elbow_dyn_deg": 12.0,
+        "heel_strike_deg": 18.0,
+        "heel_peel_deg": 26.0,
+        "crouch_floor": 0.015,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "step_width_bias": 0.040,
+        "arm_spread_bias": 6.5,
+    },
+    "BIPED_ELDERLY": {
+        "duty": 0.76,
+        "stride_scale": 0.62,
+        "lift_scale": 0.42,
+        "bob": 0.014,
+        "sway": 0.032,
+        "lean_deg": 13.0,
+        "hip_tilt_deg": 2.5,
+        "hip_twist_deg": 3.5,
+        "chest_twist_deg": 3.5,
+        "arm_swing_deg": 7.5,
+        "elbow_base_deg": 22.0,
+        "elbow_dyn_deg": 5.0,
+        "heel_strike_deg": 5.0,
+        "heel_peel_deg": 11.0,
+        "crouch_floor": 0.06,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "step_width_bias": 0.025,
+    },
+    "BIPED_ZOMBIE": {
+        "duty": 0.74,
+        "stride_scale": 0.70,
+        "lift_scale": 0.48,
+        "bob": 0.032,
+        "sway": 0.056,
+        "lean_deg": 14.0,
+        "hip_tilt_deg": 8.0,
+        "hip_twist_deg": 8.5,
+        "chest_twist_deg": 10.5,
+        "arm_swing_deg": 10.0,
+        "elbow_base_deg": 26.0,
+        "elbow_dyn_deg": 6.0,
+        "heel_strike_deg": 4.0,
+        "heel_peel_deg": 10.0,
+        "crouch_floor": 0.06,
+        "r_phase": 0.34,
+        "limp_hip_dip": 0.060,
+        "zombie_arms": True,
+        "head_tilt_deg": 16.0,
+    },
+    "BIPED_SKIP": {
+        "duty": 0.42,
+        "stride_scale": 1.18,
+        "lift_scale": 1.75,
+        "bob": 0.068,
+        "sway": 0.026,
+        "lean_deg": 4.0,
+        "hip_tilt_deg": 5.5,
+        "hip_twist_deg": 8.0,
+        "chest_twist_deg": 9.5,
+        "arm_swing_deg": 36.0,
+        "elbow_base_deg": 32.0,
+        "elbow_dyn_deg": 22.0,
+        "heel_strike_deg": 14.0,
+        "heel_peel_deg": 30.0,
+        "crouch_floor": 0.03,
+        "r_phase": 0.46,
+        "limp_hip_dip": 0.0,
+        "skip_hop": True,
+    },
+    "BIPED_JOG": {
+        "duty": 0.44,
+        "stride_scale": 1.22,
+        "lift_scale": 1.42,
+        "bob": 0.044,
+        "sway": 0.020,
+        "lean_deg": 7.5,
+        "hip_tilt_deg": 4.0,
+        "hip_twist_deg": 7.5,
+        "chest_twist_deg": 9.5,
+        "arm_swing_deg": 30.0,
+        "elbow_base_deg": 52.0,
+        "elbow_dyn_deg": 18.0,
+        "heel_strike_deg": 14.0,
+        "heel_peel_deg": 25.0,
+        "crouch_floor": 0.045,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+    },
+    "BIPED_CROUCH_WALK": {
+        "duty": 0.68,
+        "stride_scale": 0.80,
+        "lift_scale": 0.72,
+        "bob": 0.010,
+        "sway": 0.026,
+        "lean_deg": 18.0,
+        "hip_tilt_deg": 2.5,
+        "hip_twist_deg": 6.5,
+        "chest_twist_deg": 5.5,
+        "arm_swing_deg": 12.0,
+        "elbow_base_deg": 58.0,
+        "elbow_dyn_deg": 10.0,
+        "heel_strike_deg": 8.0,
+        "heel_peel_deg": 18.0,
+        "crouch_floor": 0.19,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "step_width_bias": 0.035,
+    },
+    "BIPED_IDLE_BREATHE": {
+        "duty": 1.00,
+        "stride_scale": 0.0,
+        "lift_scale": 0.0,
+        "bob": 0.008,
+        "sway": 0.016,
+        "lean_deg": 0.5,
+        "hip_tilt_deg": 1.8,
+        "hip_twist_deg": 2.2,
+        "chest_twist_deg": 2.0,
+        "arm_swing_deg": 2.5,
+        "elbow_base_deg": 12.0,
+        "elbow_dyn_deg": 2.0,
+        "heel_strike_deg": 0.0,
+        "heel_peel_deg": 0.0,
+        "crouch_floor": 0.01,
+        "r_phase": 0.50,
+        "limp_hip_dip": 0.0,
+        "idle_mode": True,
+    },
 }
 
 
@@ -345,6 +527,10 @@ def _synthesize_rigify_cycle_fast_numpy(
     duty = float(preset_params["duty"])
     r_phase = float(preset_params.get("r_phase", 0.50))
     limp_hip_dip = float(preset_params.get("limp_hip_dip", 0.0)) * (leg_len / 0.99)
+    idle_mode = bool(preset_params.get("idle_mode", False))
+    zombie_arms = bool(preset_params.get("zombie_arms", False))
+    skip_hop = bool(preset_params.get("skip_hop", False))
+    head_tilt_preset_rad = math.radians(float(preset_params.get("head_tilt_deg", 0.0)))
     arm_origin = arm_world_np[:3, 3]
 
     # Precompute inverse rest matrices for fast local basis conversion
@@ -371,10 +557,16 @@ def _synthesize_rigify_cycle_fast_numpy(
         t_delta = np.zeros(3, dtype=np.float64)
         torso_w = rest_w_22[1]
         if has_bone_22[1]:
-            bob_z = -bob_amp * math.cos(2.0 * math.pi * (2.0 * (t - 0.10)))
-            if limp_hip_dip > 1e-6:
-                bob_z -= limp_hip_dip * max(0.0, math.sin(w2pi))
-            sway_x = sway_amp * math.sin(2.0 * math.pi * (t - 0.08))
+            if idle_mode:
+                bob_z = bob_amp * math.sin(w2pi)
+                sway_x = sway_amp * math.sin(w2pi - 0.5)
+            else:
+                bob_z = -bob_amp * math.cos(2.0 * math.pi * (2.0 * (t - 0.10)))
+                if skip_hop:
+                    bob_z += 0.45 * bob_amp * max(0.0, math.sin(4.0 * math.pi * t))
+                if limp_hip_dip > 1e-6:
+                    bob_z -= limp_hip_dip * max(0.0, math.sin(w2pi))
+                sway_x = sway_amp * math.sin(2.0 * math.pi * (t - 0.08))
             t_pos = (
                 rest_w_22[1, :3, 3]
                 + up_w * (-needed_crouch + bob_z)
@@ -399,13 +591,14 @@ def _synthesize_rigify_cycle_fast_numpy(
         # 3: chest (child of torso)
         chest_yaw = chest_twist_rad * math.cos(w2pi)
         chest_roll = -0.6 * hips_roll
+        breath_pitch = -math.radians(2.8) * math.sin(w2pi) if idle_mode else 0.0
         chest_w = rest_w_22[3]
         if has_bone_22[3]:
-            c_pos = rest_w_22[3, :3, 3] + t_delta
+            c_pos = rest_w_22[3, :3, 3] + t_delta + (up_w * (0.012 * math.sin(w2pi)) if idle_mode else 0.0)
             r_chest = (
                 _axis_angle_mat3(up_w, chest_yaw)
                 @ _axis_angle_mat3(fwd_w, chest_roll)
-                @ _axis_angle_mat3(right_w, lean_rad * 0.4)
+                @ _axis_angle_mat3(right_w, lean_rad * 0.4 + breath_pitch)
             )
             chest_w = _make_m4(c_pos, r_chest @ rest_w_22[3, :3, :3])
             chest_parent_rest = torso_xform @ rest_w_22[3]
@@ -415,10 +608,7 @@ def _synthesize_rigify_cycle_fast_numpy(
         # 4: neck
         neck_w = rest_w_22[4]
         if has_bone_22[4]:
-            # Rigify neck inherits chest position and partial rotation via neck_follow
             n_cur_pos = (chest_xform @ rest_w_22[4])[:3, 3]
-            r_chest_delta = chest_w[:3, :3] @ rest_w_22[3, :3, :3].T
-            # Approximate partial rotation blend via world axis stabilization
             n_ref_rot = chest_xform[:3, :3] @ rest_w_22[4, :3, :3] if neck_follow > 0.5 else rest_w_22[4, :3, :3]
             n_ref_m = _make_m4(n_cur_pos, n_ref_rot)
             q_n = _axis_angle_mat3(up_w, -0.35 * chest_yaw) @ _axis_angle_mat3(right_w, -0.35 * lean_rad)
@@ -431,7 +621,12 @@ def _synthesize_rigify_cycle_fast_numpy(
             hd_cur_pos = (neck_xform @ rest_w_22[5])[:3, 3]
             hd_ref_rot = neck_xform[:3, :3] @ rest_w_22[5, :3, :3] if head_follow > 0.5 else rest_w_22[5, :3, :3]
             hd_ref_m = _make_m4(hd_cur_pos, hd_ref_rot)
-            q_hd = _axis_angle_mat3(up_w, -0.55 * chest_yaw) @ _axis_angle_mat3(right_w, -0.85 * lean_rad)
+            idle_look = math.radians(3.5) * math.sin(w2pi - 0.8) if idle_mode else 0.0
+            q_hd = (
+                _axis_angle_mat3(up_w, -0.55 * chest_yaw + idle_look)
+                @ _axis_angle_mat3(fwd_w, head_tilt_preset_rad)
+                @ _axis_angle_mat3(right_w, -0.85 * lean_rad)
+            )
             head_w = _make_m4(hd_cur_pos, q_hd @ hd_ref_rot)
             basis_arr[5, k] = np.linalg.inv(hd_ref_m) @ head_w
 
@@ -440,10 +635,19 @@ def _synthesize_rigify_cycle_fast_numpy(
             (6, 8, 10, 0.0, 1.0, 1),
             (7, 9, 11, r_phase, -1.0, 2),
         ):
-            u = (t + phase) % 1.0
-            fwd_off, lift_z, heel_rx, toe_rx = _eval_human_foot_trajectory(
-                u, duty, stride, step_h, heel_strike_rad, heel_peel_rad
-            )
+            if idle_mode:
+                fwd_off, lift_z, heel_rx, toe_rx = 0.0, 0.0, 0.0, 0.0
+            else:
+                u = (t + phase) % 1.0
+                fwd_off, lift_z, heel_rx, toe_rx = _eval_human_foot_trajectory(
+                    u, duty, stride, step_h, heel_strike_rad, heel_peel_rad
+                )
+                if skip_hop and u < duty:
+                    # Secondary cheerful hop during stance push
+                    s_st = u / max(duty, 1e-5)
+                    if 0.45 < s_st < 0.85:
+                        h_t = (s_st - 0.45) / 0.40
+                        lift_z += 0.35 * step_h * math.sin(math.pi * h_t)
             f_pos = (
                 rest_w_22[slot_f, :3, 3]
                 + fwd_w * fwd_off
@@ -508,6 +712,9 @@ def _synthesize_rigify_cycle_fast_numpy(
                 r_down = _rot_diff_mat3(cur_dir, down_dir)
 
                 swing_ang = sign_opp * arm_swing_rad * math.cos(2.0 * math.pi * (t - 0.04))
+                if zombie_arms:
+                    # Raised reaching zombie arms with subtle creepy bob
+                    swing_ang = math.radians(72.0) + 0.45 * swing_ang + math.radians(4.0) * math.sin(w2pi + (0.0 if sx > 0 else 1.2))
                 r_swing = _axis_angle_mat3(right_w, swing_ang)
                 yaw_in = -sx * 0.15 * max(0.0, swing_ang)
                 r_ua_tot = _axis_angle_mat3(up_w, yaw_in) @ r_swing @ r_down
@@ -834,7 +1041,7 @@ def generate_rigify_human_walk_action(
     chest_twist_rad = math.radians(p["chest_twist_deg"]) * chest_twist_mult
 
     arm_swing_mult = float(getattr(setup, "arm_swing_amount", 1.0))
-    arm_spread_deg = float(getattr(setup, "arm_spread_deg", 9.0))
+    arm_spread_deg = float(getattr(setup, "arm_spread_deg", 9.0)) + float(p.get("arm_spread_bias", 0.0))
     arm_spread_rad = math.radians(arm_spread_deg)
     arm_swing_rad = math.radians(p["arm_swing_deg"]) * arm_swing_mult
     user_elbow_deg = float(getattr(setup, "elbow_bend_deg", 15.0))
@@ -846,7 +1053,7 @@ def generate_rigify_human_walk_action(
     heel_strike_rad = math.radians(p["heel_strike_deg"]) * roll_mult
     heel_peel_rad = math.radians(p["heel_peel_deg"]) * roll_mult
 
-    step_width_off = float(getattr(setup, "step_width_offset", 0.0))
+    step_width_off = float(getattr(setup, "step_width_offset", 0.0)) + float(p.get("step_width_bias", 0.0))
     toe_out_deg = float(getattr(setup, "toe_out_deg", 5.0))
     toe_out_rad = math.radians(toe_out_deg)
 

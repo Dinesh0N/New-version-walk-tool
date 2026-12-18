@@ -65,6 +65,16 @@ def _on_overlay_toggle_changed(self, context: bpy.types.Context) -> None:
     live_handlers.tag_view3d_redraw()
 
 
+def _on_trajectory_toggle_changed(self, context: bpy.types.Context) -> None:
+    from . import footwork_solver, live_handlers
+
+    if getattr(self, "show_foot_trajectories", False) and self.armature_object is not None:
+        if not footwork_solver.get_overlay_trajectories(self.armature_object.name):
+            _on_live_param_changed(self, context)
+            return
+    live_handlers.tag_view3d_redraw()
+
+
 class FootWorkFootSlot(bpy.types.PropertyGroup):
     """Single foot/hoof/paw IK target bone slot."""
 
@@ -79,16 +89,27 @@ GAIT_EVENT_ITEMS = [
     ("BIPED_WALK", "Walk", "Natural walk"),
     ("BIPED_STROLL", "Stroll", "Relaxed casual slow walk"),
     ("HUMAN_STRUT", "Strut", "Confident strut with strong hip twist and arm swing"),
+    ("BIPED_CATWALK", "Catwalk", "Runway sashay with inward foot crossover and hip tilt"),
+    ("BIPED_SWAGGER", "Swagger", "Heavy relaxed street swagger with bouncy groove"),
+    ("BIPED_HEROIC", "Heroic", "Broad-chested heroic power walk"),
     ("BIPED_MARCH", "March", "Crisp high-knee military march"),
     ("BIPED_LIMP", "Limp", "Asymmetric injured limp gait"),
     ("BIPED_TIRED", "Tired", "Heavy slumped low-lift exhausted walk"),
+    ("BIPED_ELDERLY", "Elderly", "Short cautious stooped elderly shuffle"),
+    ("BIPED_ZOMBIE", "Zombie", "Shambling asymmetric horror walk with raised stiff arms"),
+    ("BIPED_SKIP", "Skip / Hop", "Playful energetic bouncy skipping gait"),
+    ("BIPED_JOG", "Jog", "Rhythmic mid-speed light jog"),
     ("BIPED_RUN", "Run", "Run with flight phase"),
     ("BIPED_SPRINT", "Sprint", "Fast athletic forward-leaning sprint"),
     ("BIPED_SNEAK", "Sneak", "Low careful sneak"),
+    ("BIPED_CROUCH_WALK", "Crouch Walk", "Tactical low-profile combat crouch walk"),
+    ("BIPED_IDLE_BREATHE", "Idle Breathe", "Standing idle breathing and subtle weight shift"),
     ("QUAD_WALK", "Quad Walk", "Quadruped 4-beat walk"),
+    ("QUAD_PACE", "Quad Pace", "Quadruped 2-beat lateral amble/pace"),
     ("QUAD_TROT", "Quad Trot", "Quadruped diagonal trot"),
     ("QUAD_CANTER", "Quad Canter", "Quadruped 3-beat asymmetrical canter"),
     ("QUAD_GALLOP", "Quad Gallop", "Quadruped fast 4-beat suspension gallop"),
+    ("QUAD_BOUND", "Quad Bound", "Quadruped energetic 2-beat bounding leap"),
     ("MULTI_ALT", "Creature Alternating", "Multi-legged alternating gait"),
     ("CUSTOM_ACTION", "Custom Action", "Blend into a user-authored in-place cycle action"),
 ]
@@ -143,6 +164,7 @@ class FootWorkPathEvent(bpy.types.PropertyGroup):
             ("SPEED", "Speed Change", "Change travel speed from this point on (smoothly blended)"),
             ("GAIT", "Gait Change", "Blend into another gait (walk/run/sneak/custom) from this point on"),
             ("FACING", "Facing Change", "Walk backwards / strafe / custom body angle from this point on"),
+            ("JUMP", "Jump / Gap", "Ballistic jump arc with takeoff crouch, mid-air tuck, and landing squash"),
         ],
         default="PAUSE",
         update=_on_event_changed,
@@ -207,6 +229,48 @@ class FootWorkPathEvent(bpy.types.PropertyGroup):
         unit="LENGTH",
         update=_on_event_changed,
     )
+    jump_height: bpy.props.FloatProperty(
+        name="Jump Height",
+        description="Peak vertical arc height above the path/ground during the jump",
+        default=0.75,
+        min=0.1,
+        max=6.0,
+        unit="LENGTH",
+        update=_on_event_changed,
+    )
+    jump_distance: bpy.props.FloatProperty(
+        name="Jump Span",
+        description="Horizontal path distance crossed while airborne",
+        default=1.6,
+        min=0.2,
+        max=15.0,
+        unit="LENGTH",
+        update=_on_event_changed,
+    )
+    jump_anticipation_frames: bpy.props.IntProperty(
+        name="Takeoff Crouch (f)",
+        description="Frames of anticipation crouch before launch (feet remain planted)",
+        default=6,
+        min=0,
+        max=30,
+        update=_on_event_changed,
+    )
+    jump_landing_frames: bpy.props.IntProperty(
+        name="Landing Squash (f)",
+        description="Frames of impact compression and recovery after touchdown",
+        default=8,
+        min=0,
+        max=30,
+        update=_on_event_changed,
+    )
+    jump_tuck: bpy.props.FloatProperty(
+        name="Mid-Air Tuck",
+        description="How much legs/feet tuck up toward the pelvis at the jump apex",
+        default=0.45,
+        min=0.0,
+        max=1.5,
+        update=_on_event_changed,
+    )
 
 
 class FootWorkRigSetup(bpy.types.PropertyGroup):
@@ -258,6 +322,60 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         default="",
         update=_on_rig_mapping_changed,
     )
+    spine_bone: bpy.props.StringProperty(
+        name="Spine / Chest",
+        description="Optional chest or upper-spine bone for live lean, roll, twist, and breathing",
+        default="",
+        update=_on_live_param_changed,
+    )
+    neck_bone: bpy.props.StringProperty(
+        name="Neck",
+        description="Optional neck bone for live stabilization and look-at distribution",
+        default="",
+        update=_on_live_param_changed,
+    )
+    head_bone: bpy.props.StringProperty(
+        name="Head",
+        description="Optional head bone for live pitch, yaw, tilt, and stabilization",
+        default="",
+        update=_on_live_param_changed,
+    )
+    shoulder_l_bone: bpy.props.StringProperty(
+        name="Shoulder L",
+        description="Optional left shoulder/clavicle bone for live shrug and breathing",
+        default="",
+        update=_on_live_param_changed,
+    )
+    shoulder_r_bone: bpy.props.StringProperty(
+        name="Shoulder R",
+        description="Optional right shoulder/clavicle bone for live shrug and breathing",
+        default="",
+        update=_on_live_param_changed,
+    )
+    arm_l_bone: bpy.props.StringProperty(
+        name="Arm / Hand L",
+        description="Optional left upper arm or hand IK control for live arm swing scaling",
+        default="",
+        update=_on_live_param_changed,
+    )
+    arm_r_bone: bpy.props.StringProperty(
+        name="Arm / Hand R",
+        description="Optional right upper arm or hand IK control for live arm swing scaling",
+        default="",
+        update=_on_live_param_changed,
+    )
+    pole_l_bone: bpy.props.StringProperty(
+        name="Knee Pole L",
+        description="Optional left knee IK pole target for live knee spread adjustment",
+        default="",
+        update=_on_live_param_changed,
+    )
+    pole_r_bone: bpy.props.StringProperty(
+        name="Knee Pole R",
+        description="Optional right knee IK pole target for live knee spread adjustment",
+        default="",
+        update=_on_live_param_changed,
+    )
     foot_bones: bpy.props.CollectionProperty(
         name="Feet / Hooves",
         type=FootWorkFootSlot,
@@ -285,22 +403,33 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
     # Procedural gait settings
     gait_preset: bpy.props.EnumProperty(
         name="Gait Preset",
-        description="Gait pattern used when generating a walk cycle",
+        description="Animation style used when generating a walk, run, idle, or creature cycle",
         items=[
             ("AUTO", "Auto (2=Human/Biped, 4=Horse)", "Pick gait automatically from rig and foot count"),
             ("BIPED_WALK", "Human Natural Walk", "Two-legged alternating walk cycle"),
             ("BIPED_STROLL", "Human Relaxed Stroll", "Slow, relaxed casual walk"),
             ("HUMAN_STRUT", "Human Confident Strut", "Expressive hip-twist and strong arm swing walk"),
+            ("BIPED_CATWALK", "Human Runway Catwalk", "Runway sashay with inward foot crossover and strong hip tilt"),
+            ("BIPED_SWAGGER", "Human Street Swagger", "Cool relaxed heavy bounce walk with wide groove"),
+            ("BIPED_HEROIC", "Human Heroic Power Walk", "Broad-chested commanding armored/heroic stride"),
             ("BIPED_MARCH", "Human Crisp March", "Upright rhythmic march with higher knee lift"),
             ("BIPED_LIMP", "Human Injured Limp", "Asymmetric limp with favored leg and hip dip"),
             ("BIPED_TIRED", "Human Tired Walk", "Heavy slumped low-energy shuffling walk"),
+            ("BIPED_ELDERLY", "Human Elderly Shuffle", "Short cautious stooped walk with gentle low steps"),
+            ("BIPED_ZOMBIE", "Human Shambling Zombie", "Asymmetric dragging horror walk with stiff raised arms"),
+            ("BIPED_SKIP", "Human Playful Skip", "Joyful energetic bouncy skipping/hopping stride"),
+            ("BIPED_JOG", "Human Rhythmic Jog", "Light steady mid-speed jog between walk and run"),
             ("BIPED_RUN", "Human / Biped Run", "Two-legged run with flight phase"),
             ("BIPED_SPRINT", "Human Athletic Sprint", "Fast explosive forward-leaning sprint"),
             ("BIPED_SNEAK", "Human / Biped Sneak", "Low-crouch long-stance careful walk"),
+            ("BIPED_CROUCH_WALK", "Human Tactical Crouch Walk", "Deep combat crouch with steady low head and guarded arms"),
+            ("BIPED_IDLE_BREATHE", "Standing Idle Breathing", "In-place standing idle with chest breathing and weight shift"),
             ("QUAD_WALK", "Horse / Quadruped Walk (4-Beat)", "RL -> FL -> RR -> FR 4-beat walk"),
+            ("QUAD_PACE", "Quadruped Pace / Amble (2-Beat)", "Lateral-pair 2-beat pace (FL+RL vs FR+RR)"),
             ("QUAD_TROT", "Horse / Quadruped Trot (2-Beat)", "Diagonal pair 2-beat trot"),
             ("QUAD_CANTER", "Horse / Quadruped Canter (3-Beat)", "Asymmetrical 3-beat bounding canter"),
             ("QUAD_GALLOP", "Horse / Quadruped Gallop (4-Beat)", "High-speed 4-beat suspension gallop"),
+            ("QUAD_BOUND", "Quadruped Bounding Leap (2-Beat)", "Front-pair vs rear-pair energetic leaping bound"),
             ("MULTI_ALT", "Creature Alternating", "Multi-legged alternating tripod/wave gait"),
         ],
         default="AUTO",
@@ -507,6 +636,223 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="In-Place Treadmill Preview",
         description="Keep character walking in place at origin to tune cadence and style live",
         default=False,
+        update=_on_live_param_changed,
+    )
+
+    # Real-time rig bone posture & secondary-motion controls (work on procedural, Rigify & custom rigs)
+    hip_bob_scale_live: bpy.props.FloatProperty(
+        name="Live Hip Bob Scale",
+        description="Real-time multiplier on vertical pelvis bob oscillation",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_live_param_changed,
+    )
+    hip_sway_scale_live: bpy.props.FloatProperty(
+        name="Live Hip Sway Scale",
+        description="Real-time multiplier on lateral pelvis weight shift",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_live_param_changed,
+    )
+    spine_pitch_offset_deg: bpy.props.FloatProperty(
+        name="Spine Lean (°)",
+        description="Live forward/backward torso & chest pitch offset",
+        default=0.0,
+        min=-30.0,
+        max=45.0,
+        update=_on_live_param_changed,
+    )
+    spine_roll_offset_deg: bpy.props.FloatProperty(
+        name="Spine Side Tilt (°)",
+        description="Live lateral spine/chest tilt offset",
+        default=0.0,
+        min=-25.0,
+        max=25.0,
+        update=_on_live_param_changed,
+    )
+    spine_yaw_offset_deg: bpy.props.FloatProperty(
+        name="Spine Twist (°)",
+        description="Live upper-body yaw twist offset",
+        default=0.0,
+        min=-45.0,
+        max=45.0,
+        update=_on_live_param_changed,
+    )
+    head_pitch_offset_deg: bpy.props.FloatProperty(
+        name="Head Pitch (°)",
+        description="Live head look up/down offset",
+        default=0.0,
+        min=-45.0,
+        max=45.0,
+        update=_on_live_param_changed,
+    )
+    head_yaw_offset_deg: bpy.props.FloatProperty(
+        name="Head Turn (°)",
+        description="Live head turn left/right offset",
+        default=0.0,
+        min=-60.0,
+        max=60.0,
+        update=_on_live_param_changed,
+    )
+    head_tilt_offset_deg: bpy.props.FloatProperty(
+        name="Head Tilt (°)",
+        description="Live head side roll/tilt offset",
+        default=0.0,
+        min=-35.0,
+        max=35.0,
+        update=_on_live_param_changed,
+    )
+    head_stabilize: bpy.props.FloatProperty(
+        name="Head Stabilization",
+        description="Dampen head rotation wobble to keep gaze level during vigorous walks/runs",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
+    shoulder_shrug_deg: bpy.props.FloatProperty(
+        name="Shoulder Shrug (°)",
+        description="Live shoulder/clavicle lift (+) or drop (-) posture offset",
+        default=0.0,
+        min=-20.0,
+        max=25.0,
+        update=_on_live_param_changed,
+    )
+    arm_swing_scale_live: bpy.props.FloatProperty(
+        name="Live Arm Swing Scale",
+        description="Real-time multiplier on arm swing motion (works on procedural & custom clips)",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_live_param_changed,
+    )
+    wrist_relax_deg: bpy.props.FloatProperty(
+        name="Wrist Relax (°)",
+        description="Live wrist flex/droop angle layered on FK/IK hands",
+        default=0.0,
+        min=-40.0,
+        max=40.0,
+        update=_on_live_param_changed,
+    )
+    breathing_amount: bpy.props.FloatProperty(
+        name="Chest Breathing",
+        description="Live secondary chest & shoulder breathing motion layered onto walk or idle",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
+    knee_out_offset: bpy.props.FloatProperty(
+        name="Knee Spread Offset",
+        description="Live outward (+) or inward (-) knee pole target offset",
+        default=0.0,
+        min=-0.30,
+        max=0.30,
+        unit="LENGTH",
+        update=_on_live_param_changed,
+    )
+    foot_roll_scale_live: bpy.props.FloatProperty(
+        name="Live Foot Roll Scale",
+        description="Real-time multiplier on heel-toe rocker / foot roll channels",
+        default=1.0,
+        min=0.0,
+        max=2.5,
+        update=_on_live_param_changed,
+    )
+    foot_pitch_offset_deg: bpy.props.FloatProperty(
+        name="Foot Pitch Offset (°)",
+        description="Live ankle/foot pitch bias (e.g. high heels or toe-first contact)",
+        default=0.0,
+        min=-25.0,
+        max=25.0,
+        update=_on_live_param_changed,
+    )
+
+    # Clean Keyframes & Handle Types settings
+    keyframe_mode: bpy.props.EnumProperty(
+        name="Keyframe Mode",
+        description="How solved F-curves are written for Graph Editor editing and playback",
+        items=[
+            (
+                "DENSE_LIVE",
+                "Dense Linear (Fastest Live)",
+                "Write every frame with fast linear keys for lowest-latency interactive dragging",
+            ),
+            (
+                "DENSE_BEZIER",
+                "Dense + Handle Types",
+                "Write every frame using the chosen interpolation and Bezier handle type",
+            ),
+            (
+                "CLEAN_REDUCED",
+                "Clean Sparse Keyframes",
+                "Automatically reduce redundant keys while preserving contact plateaus and motion peaks",
+            ),
+            (
+                "STEPPED_KEYPOSES",
+                "Contact & Key Poses",
+                "Keep clean animation poses at regular intervals plus exact foot contact transitions",
+            ),
+        ],
+        default="DENSE_LIVE",
+        update=_on_live_param_changed,
+    )
+    keyframe_interpolation: bpy.props.EnumProperty(
+        name="Interpolation",
+        description="Keyframe interpolation used for clean keyframes and Bezier output",
+        items=[
+            ("BEZIER", "Bezier (Smooth)", "Smooth spline curves with configurable tangent handles"),
+            ("LINEAR", "Linear (Exact)", "Exact straight linear segments between keyframes"),
+            ("CONSTANT", "Constant (Stepped)", "Stepped blocking preview between poses"),
+        ],
+        default="BEZIER",
+        update=_on_live_param_changed,
+    )
+    keyframe_handle_type: bpy.props.EnumProperty(
+        name="Handle Type",
+        description="Bezier tangent handle type applied to generated keyframes",
+        items=[
+            ("AUTO_CLAMPED", "Auto Clamped (No Overshoot)", "Smooth handles clamped at peaks to prevent floor dipping"),
+            ("AUTO", "Automatic (Smooth)", "Classic smooth automatic spline handles"),
+            ("VECTOR", "Vector (Sharp / Crisp)", "Straight handles toward neighboring keys"),
+            ("ALIGNED", "Aligned (Editable Smooth)", "Collinear smooth handles easy to tweak manually"),
+            ("FREE", "Free (Independent)", "Independent left and right tangent handles"),
+        ],
+        default="AUTO_CLAMPED",
+        update=_on_live_param_changed,
+    )
+    smart_contact_handles: bpy.props.BoolProperty(
+        name="Smart Contact Handles",
+        description="Use VECTOR handles on flat planted-foot plateaus and smooth handles on swing arcs to prevent Bezier overshoot",
+        default=True,
+        update=_on_live_param_changed,
+    )
+    clean_preserve_extrema: bpy.props.BoolProperty(
+        name="Preserve Peaks & Extremes",
+        description="Always keep local maxima and minima (stride peaks, lift height, hip bob) when cleaning keyframes",
+        default=True,
+        update=_on_live_param_changed,
+    )
+    keyframe_clean_tolerance: bpy.props.FloatProperty(
+        name="Clean Tolerance",
+        description="Simplification error threshold for Clean Keyframes (smaller = tighter accuracy, larger = fewer keys)",
+        default=0.0015,
+        min=0.0001,
+        max=0.05,
+        precision=4,
+        step=0.05,
+        update=_on_live_param_changed,
+    )
+    keyframe_pose_step: bpy.props.IntProperty(
+        name="Pose Interval (Frames)",
+        description="Frame interval between blocking key poses in Contact & Key Poses mode",
+        default=4,
+        min=2,
+        max=24,
         update=_on_live_param_changed,
     )
 
@@ -967,6 +1313,183 @@ class FootWorkRigSetup(bpy.types.PropertyGroup):
         name="Show Footstep Overlay",
         description="Display solved footstep anchors in the 3D Viewport",
         default=True,
+        update=_on_overlay_toggle_changed,
+    )
+
+    # --- v2.3.0 Secondary Overlap & Inertia (Spring Physics) ---
+    enable_secondary_overlap: bpy.props.BoolProperty(
+        name="Secondary Overlap & Inertia",
+        description="Add live physically damped spring follow-through on spine, head, arms & prop",
+        default=False,
+        update=_on_live_param_changed,
+    )
+    overlap_strength: bpy.props.FloatProperty(
+        name="Overlap Strength",
+        description="Amplitude of acceleration, braking, turn inertia, and landing bounce",
+        default=0.65,
+        min=0.0,
+        max=2.0,
+        update=_on_live_param_changed,
+    )
+    overlap_damping: bpy.props.FloatProperty(
+        name="Spring Damping",
+        description="Higher values settle quickly; lower values add lively elastic bounce",
+        default=0.45,
+        min=0.1,
+        max=1.0,
+        update=_on_live_param_changed,
+    )
+    overlap_stiffness: bpy.props.FloatProperty(
+        name="Spring Stiffness",
+        description="Natural spring frequency (higher = snappier response)",
+        default=2.2,
+        min=0.5,
+        max=6.0,
+        update=_on_live_param_changed,
+    )
+    overlap_delay_frames: bpy.props.FloatProperty(
+        name="Chain Delay (f)",
+        description="Hierarchical follow-through frame lag from spine to head/arms/prop",
+        default=2.0,
+        min=0.0,
+        max=8.0,
+        update=_on_live_param_changed,
+    )
+    overlap_prop_bone: bpy.props.StringProperty(
+        name="Tail / Cape / Prop Bone",
+        description="Optional extra bone (tail, cape, ponytail, bag) receiving strong spring drag",
+        default="",
+        update=_on_live_param_changed,
+    )
+
+    # --- v2.3.0 Start / Stop / Pivot-Turn Transitions ---
+    enable_smart_transitions: bpy.props.BoolProperty(
+        name="Smart Start / Stop / Pivot",
+        description="Add procedural anticipation launch, brake settle, corner lead-in, or custom transition clips",
+        default=False,
+        update=_on_live_param_changed,
+    )
+    transition_start_frames: bpy.props.IntProperty(
+        name="Start Transition (f)",
+        description="Frame duration for idle-to-walk anticipation launch",
+        default=14,
+        min=4,
+        max=60,
+        update=_on_live_param_changed,
+    )
+    transition_stop_frames: bpy.props.IntProperty(
+        name="Stop Transition (f)",
+        description="Frame duration for walk-to-idle brake settle",
+        default=16,
+        min=4,
+        max=60,
+        update=_on_live_param_changed,
+    )
+    pivot_turn_anticipation: bpy.props.FloatProperty(
+        name="Pivot Lead-In",
+        description="Head/chest anticipation lead-in and counter-hip twist around sharp corners",
+        default=0.75,
+        min=0.0,
+        max=1.5,
+        update=_on_live_param_changed,
+    )
+    start_transition_action: bpy.props.PointerProperty(
+        name="Start Clip",
+        type=bpy.types.Action,
+        description="Optional custom Idle-to-Walk action blended during launch",
+        update=_on_live_param_changed,
+    )
+    stop_transition_action: bpy.props.PointerProperty(
+        name="Stop Clip",
+        type=bpy.types.Action,
+        description="Optional custom Walk-to-Idle action blended during stopping",
+        update=_on_live_param_changed,
+    )
+    pivot_turn_action: bpy.props.PointerProperty(
+        name="Pivot Turn Clip",
+        type=bpy.types.Action,
+        description="Optional custom 90°/180° Pivot Turn action blended around sharp corners",
+        update=_on_live_param_changed,
+    )
+
+    # --- v2.3.0 Upper-Body Pose & Cycle Layering ---
+    upper_body_overlay: bpy.props.EnumProperty(
+        name="Upper-Body Overlay",
+        description="Layer an upper-body pose or animated gesture over any walk without affecting feet",
+        items=[
+            ("NONE", "None (Base Walk)", "Use the base walk action's upper body"),
+            ("CARRY_BOX", "Carry Box / Crate", "Both arms forward supporting a box with slight counter-lean"),
+            ("CARRY_RIFLE", "Carry Tool / Rifle", "Two-handed asymmetric ready stance with stabilized head"),
+            ("HOLD_PHONE", "Look at Phone", "Arm raised holding phone while gazing downward"),
+            ("HANDS_POCKETS", "Hands in Pockets", "Elbows tucked, relaxed dropped shoulders, wrists at hips"),
+            ("WAVE_GREET", "Wave / Greeting", "Right arm raised waving live while walking naturally"),
+            ("FLASHLIGHT", "Hold Torch / Lantern", "Arm extended steady forward with gentle scanning sweep"),
+            ("CUSTOM_UPPER", "Custom Upper Action", "Blend a custom Blender Action onto upper-body bones only"),
+        ],
+        default="NONE",
+        update=_on_live_param_changed,
+    )
+    upper_body_overlay_blend: bpy.props.FloatProperty(
+        name="Overlay Blend",
+        description="Blend weight of the upper-body overlay over the base walk",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        update=_on_live_param_changed,
+    )
+    upper_body_overlay_action: bpy.props.PointerProperty(
+        name="Upper-Body Action",
+        type=bpy.types.Action,
+        description="Custom Action blended onto upper-body bones when mode is Custom Upper Action",
+        update=_on_live_param_changed,
+    )
+    upper_body_wave_speed: bpy.props.FloatProperty(
+        name="Gesture Cadence",
+        description="Speed multiplier for animated upper-body overlays (Wave / Torch Scan)",
+        default=1.0,
+        min=0.2,
+        max=3.0,
+        update=_on_live_param_changed,
+    )
+
+    # --- v2.3.0 Viewport Interaction, Heatmaps & Live Foot-Arc Trajectories ---
+    show_event_gizmos: bpy.props.BoolProperty(
+        name="3D Event Gizmos",
+        description="Show draggable 3D gizmos on the walk path curve for Pause/Speed/Gait/Facing/Jump events",
+        default=True,
+        update=_on_overlay_toggle_changed,
+    )
+    path_heatmap_mode: bpy.props.EnumProperty(
+        name="Path Heatmap",
+        description="Color-code the walk path in the 3D Viewport by speed, slope, or turn tightness",
+        items=[
+            ("OFF", "Off", "Disable path heatmap overlay"),
+            ("SPEED", "Speed", "Blue (slow/pause) -> Green (walk) -> Orange/Red (fast/run)"),
+            ("SLOPE", "Slope", "Green (flat) -> Yellow (grade) -> Red (steep incline/decline)"),
+            ("CURVATURE", "Curvature", "Cyan (straight) -> Amber (bend) -> Magenta (sharp corner)"),
+        ],
+        default="OFF",
+        update=_on_overlay_toggle_changed,
+    )
+    show_foot_trajectories: bpy.props.BoolProperty(
+        name="Live Foot Arcs",
+        description="Draw 3D foot motion-path arcs and keyframe handles live in the viewport",
+        default=False,
+        update=_on_trajectory_toggle_changed,
+    )
+    trajectory_show_keys: bpy.props.BoolProperty(
+        name="Show Keyframe Dots",
+        description="Display Bezier smooth keys and crisp Vector contact key markers along foot arcs",
+        default=True,
+        update=_on_overlay_toggle_changed,
+    )
+    trajectory_window_frames: bpy.props.IntProperty(
+        name="Arc Window (0=All)",
+        description="Limit foot trajectory arcs to +/- N frames around the current playhead (0 = entire path)",
+        default=0,
+        min=0,
+        max=240,
         update=_on_overlay_toggle_changed,
     )
 

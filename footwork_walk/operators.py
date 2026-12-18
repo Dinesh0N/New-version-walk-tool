@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import bpy
 from mathutils import Vector
@@ -52,6 +53,30 @@ def _populate_feet_collection(setup, foot_pbs: list[bpy.types.PoseBone]) -> None
         item = setup.foot_bones.add()
         item.bone_name = pb.name
     setup.active_foot_index = 0
+
+
+def _apply_detected_upper_bones(setup, det: dict, *, overwrite: bool = False) -> None:
+    """Populate upper-body, arm, and IK pole bone slots from auto-detection results."""
+    mapping = (
+        ("spine_bone", "spine"),
+        ("neck_bone", "neck"),
+        ("head_bone", "head"),
+        ("shoulder_l_bone", "shoulder_l"),
+        ("shoulder_r_bone", "shoulder_r"),
+        ("arm_l_bone", "arm_l"),
+        ("arm_r_bone", "arm_r"),
+        ("pole_l_bone", "pole_l"),
+        ("pole_r_bone", "pole_r"),
+    )
+    for attr, key in mapping:
+        val = det.get(key)
+        bname = val.name if hasattr(val, "name") else (str(val) if val else "")
+        if not bname:
+            if overwrite:
+                setattr(setup, attr, "")
+            continue
+        if overwrite or not getattr(setup, attr, ""):
+            setattr(setup, attr, bname)
 
 
 def _auto_fit_gait_scale(arm_obj: bpy.types.Object, setup) -> None:
@@ -171,6 +196,7 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
                         det = rig_analyzer.auto_detect_rig_controls(arm_obj)
                         if det.get("pelvis") is not None and det["pelvis"] != root_pb:
                             setup.pelvis_bone = det["pelvis"].name
+                        _apply_detected_upper_bones(setup, det, overwrite=False)
 
             # Fallback to structural auto-detection when controls aren't configured yet
             if not setup.root_bone or len(setup.foot_bones) == 0:
@@ -185,6 +211,10 @@ class FOOTWORK_OT_quick_walk_path(bpy.types.Operator):
                 if det.get("pelvis") is not None and det["pelvis"] != det["root"]:
                     setup.pelvis_bone = det["pelvis"].name
                 _populate_feet_collection(setup, det["feet"])
+                _apply_detected_upper_bones(setup, det, overwrite=False)
+            elif not setup.spine_bone and not setup.head_bone:
+                det = rig_analyzer.auto_detect_rig_controls(arm_obj)
+                _apply_detected_upper_bones(setup, det, overwrite=False)
 
             if rig_analyzer.is_rigify_rig(arm_obj) and not setup.pelvis_bone:
                 if "torso" in arm_obj.pose.bones:
@@ -291,6 +321,7 @@ class FOOTWORK_OT_assign_from_selection(bpy.types.Operator):
         det = rig_analyzer.auto_detect_rig_controls(arm_obj)
         if det.get("pelvis") is not None and det["pelvis"] != root_pb:
             setup.pelvis_bone = det["pelvis"].name
+        _apply_detected_upper_bones(setup, det, overwrite=False)
         footwork_solver.invalidate_rig_cache(arm_obj.name)
         setup.status_message = f"Assigned root '{root_pb.name}' + {len(foot_pbs)} feet"
         self.report({"INFO"}, setup.status_message)
@@ -298,7 +329,7 @@ class FOOTWORK_OT_assign_from_selection(bpy.types.Operator):
 
 
 class FOOTWORK_OT_auto_detect_rig(bpy.types.Operator):
-    """Automatically detect Root, Pelvis, and IK Foot controls on the Armature"""
+    """Automatically detect Root, Pelvis, Upper-Body, Arm, Pole, and IK Foot controls on the Armature"""
 
     bl_idname = "footwork.auto_detect_rig"
     bl_label = "Auto-Detect Rig"
@@ -329,10 +360,26 @@ class FOOTWORK_OT_auto_detect_rig(bpy.types.Operator):
         setup.root_bone = det["root"].name
         setup.pelvis_bone = det["pelvis"].name if det["pelvis"] is not None else ""
         _populate_feet_collection(setup, det["feet"])
+        _apply_detected_upper_bones(setup, det, overwrite=True)
         _auto_fit_gait_scale(arm_obj, setup)
         footwork_solver.invalidate_rig_cache(arm_obj.name)
+        n_upper = sum(
+            1
+            for attr in (
+                "spine_bone",
+                "neck_bone",
+                "head_bone",
+                "shoulder_l_bone",
+                "shoulder_r_bone",
+                "arm_l_bone",
+                "arm_r_bone",
+                "pole_l_bone",
+                "pole_r_bone",
+            )
+            if getattr(setup, attr, "")
+        )
         setup.status_message = (
-            f"Detected '{setup.root_bone}' + {len(det['feet'])} IK feet"
+            f"Detected '{setup.root_bone}', {len(det['feet'])} feet & {n_upper} body controls"
         )
         self.report({"INFO"}, setup.status_message)
         return {"FINISHED"}
@@ -424,6 +471,12 @@ class FOOTWORK_OT_generate_procedural_cycle(bpy.types.Operator):
             if setup.path_object is not None:
                 footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
                 live_handlers.record_setup_signatures(setup)
+            elif getattr(setup, "keyframe_mode", "DENSE_LIVE") != "DENSE_LIVE":
+                slot = compat.find_object_slot(action, setup.armature_object)
+                bag = compat.get_channelbag(action, slot)
+                if bag is not None:
+                    footwork_solver._finalize_solved_keyframes(bag, setup)
+                    action.update_tag()
         except Exception as exc:
             self.report({"ERROR"}, f"Procedural gait failed: {exc}")
             return {"CANCELLED"}
@@ -571,8 +624,22 @@ class FOOTWORK_OT_bake_and_unlink(bpy.types.Operator):
                 slot = compat.find_object_slot(setup.solved_action, arm_obj)
                 bag = compat.get_channelbag(setup.solved_action, slot)
                 if bag is not None:
-                    before_k, after_k = compat.reduce_channelbag_keyframes(bag)
-                    msg = f"Baked & reduced keys ({before_k} -> {after_k})"
+                    tol = max(1e-5, float(getattr(setup, "keyframe_clean_tolerance", 0.0025)))
+                    interp = str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+                    htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+                    smart = bool(getattr(setup, "smart_contact_handles", True))
+                    extrema = bool(getattr(setup, "clean_preserve_extrema", True))
+                    before_k, after_k = compat.clean_channelbag_keyframes(
+                        bag,
+                        pos_tol=tol,
+                        rot_tol=tol * 2.5,
+                        interpolation=interp,
+                        handle_type=htype,
+                        preserve_extrema=extrema,
+                        smart_contact_handles=smart,
+                    )
+                    setup.solved_action.update_tag()
+                    msg = f"Baked & cleaned keys ({before_k} -> {after_k}, {htype})"
             setup.live_update = False
             setup.status_message = msg
             live_handlers.record_setup_signatures(setup)
@@ -620,10 +687,9 @@ class FOOTWORK_OT_restore_original(bpy.types.Operator):
             src_act = setup.source_action
             compat.assign_action_to_object(arm_obj, src_act)
             setup.live_update = False
-            footwork_solver._OVERLAY_CACHE.pop(arm_obj.name, None)
-            footwork_solver._MARKER_CACHE.pop(arm_obj.name, None)
+            footwork_solver.clear_rig_overlays(arm_obj.name)
             footwork_solver._DIST_CACHE.pop(arm_obj.name, None)
-            footwork_solver._bump_overlay_rev(arm_obj.name)
+            live_handlers.invalidate_overlay_cache(arm_obj.name)
             setup.status_message = f"Restored '{setup.source_action.name}'"
             arm_obj.update_tag(refresh={"DATA"})
         finally:
@@ -705,6 +771,7 @@ class FOOTWORK_OT_add_path_event(bpy.types.Operator):
             ("SPEED", "Speed Change", "Change travel speed smoothly from this point"),
             ("GAIT", "Gait Change", "Blend into another gait from this point"),
             ("FACING", "Facing Change", "Walk backwards, strafe, or custom angle from this point"),
+            ("JUMP", "Jump / Gap / Drop", "Parabolic jump arc with crouch takeoff and landing settle"),
         ],
         default="PAUSE",
     )
@@ -1383,12 +1450,53 @@ _PRESET_EXPORT_FIELDS = (
     "turn_in_place",
     "turn_in_place_angle",
     "turn_in_place_speed",
+    "hip_bob_scale_live",
+    "hip_sway_scale_live",
+    "spine_pitch_offset_deg",
+    "spine_roll_offset_deg",
+    "spine_yaw_offset_deg",
+    "head_pitch_offset_deg",
+    "head_yaw_offset_deg",
+    "head_tilt_offset_deg",
+    "head_stabilize",
+    "shoulder_shrug_deg",
+    "arm_swing_scale_live",
+    "wrist_relax_deg",
+    "breathing_amount",
+    "knee_out_offset",
+    "foot_roll_scale_live",
+    "foot_pitch_offset_deg",
+    "keyframe_mode",
+    "keyframe_interpolation",
+    "keyframe_handle_type",
+    "smart_contact_handles",
+    "clean_preserve_extrema",
+    "keyframe_clean_tolerance",
+    "keyframe_pose_step",
+    "enable_secondary_overlap",
+    "overlap_strength",
+    "overlap_damping",
+    "overlap_stiffness",
+    "overlap_delay_frames",
+    "overlap_prop_bone",
+    "enable_smart_transitions",
+    "transition_start_frames",
+    "transition_stop_frames",
+    "pivot_turn_anticipation",
+    "upper_body_overlay",
+    "upper_body_overlay_blend",
+    "upper_body_wave_speed",
+    "show_event_gizmos",
+    "path_heatmap_mode",
+    "show_foot_trajectories",
+    "trajectory_show_keys",
+    "trajectory_window_frames",
 )
 
 
 def serialize_setup_preset(setup) -> dict:
     """Serialize portable FootWork gait and solver parameters to a JSON-safe dict."""
-    out: dict = {"format": "footwork_preset_v2", "version": "2.1.0", "params": {}}
+    out: dict = {"format": "footwork_preset_v2", "version": "2.3.0", "params": {}}
     params = out["params"]
     for key in _PRESET_EXPORT_FIELDS:
         if hasattr(setup, key):
@@ -1433,7 +1541,7 @@ class FOOTWORK_OT_localize_linked_action(bpy.types.Operator):
         if setup is None or setup.source_action is None:
             return {"CANCELLED"}
         old_name = setup.source_action.name
-        local_act = library_rigs.localize_linked_action(setup.source_action)
+        local_act = library_rigs.localize_linked_action(setup.armature_object, setup.source_action)
         if local_act is None:
             self.report({"ERROR"}, f"Could not localize linked action '{old_name}'.")
             return {"CANCELLED"}
@@ -1522,6 +1630,26 @@ class FOOTWORK_OT_reset_live_adjustments(bpy.types.Operator):
             setup.gait_asymmetry = 0.0
             setup.organic_noise = 0.0
             setup.treadmill_preview = False
+            setup.hip_bob_scale_live = 1.0
+            setup.hip_sway_scale_live = 1.0
+            setup.spine_pitch_offset_deg = 0.0
+            setup.spine_roll_offset_deg = 0.0
+            setup.spine_yaw_offset_deg = 0.0
+            setup.head_pitch_offset_deg = 0.0
+            setup.head_yaw_offset_deg = 0.0
+            setup.head_tilt_offset_deg = 0.0
+            setup.head_stabilize = 0.0
+            setup.shoulder_shrug_deg = 0.0
+            setup.arm_swing_scale_live = 1.0
+            setup.wrist_relax_deg = 0.0
+            setup.breathing_amount = 0.0
+            setup.knee_out_offset = 0.0
+            setup.foot_roll_scale_live = 1.0
+            setup.foot_pitch_offset_deg = 0.0
+            setup.enable_secondary_overlap = False
+            setup.enable_smart_transitions = False
+            setup.upper_body_overlay = "NONE"
+            setup.upper_body_overlay_blend = 1.0
             if (
                 setup.armature_object is not None
                 and setup.path_object is not None
@@ -1531,7 +1659,7 @@ class FOOTWORK_OT_reset_live_adjustments(bpy.types.Operator):
                 live_handlers.record_setup_signatures(setup)
         finally:
             live_handlers.pop_suppress()
-        self.report({"INFO"}, "Reset real-time walk adjustments to defaults.")
+        self.report({"INFO"}, "Reset real-time walk & rig bone adjustments to defaults.")
         return {"FINISHED"}
 
 
@@ -1755,6 +1883,7 @@ class FOOTWORK_OT_copy_setup_to_selected(bpy.types.Operator):
                         dst_setup.root_bone = det["root"].name
                         dst_setup.pelvis_bone = det["pelvis"].name if det.get("pelvis") is not None else ""
                         _populate_feet_collection(dst_setup, det["feet"])
+                        _apply_detected_upper_bones(dst_setup, det, overwrite=True)
                 if dst_setup.path_object is not None and dst_setup.source_action is not None:
                     footwork_solver.solve_walk_on_path(scene, dst_setup, force_reanalyze=False)
                     live_handlers.record_setup_signatures(dst_setup)
@@ -1857,6 +1986,448 @@ class FOOTWORK_OT_import_preset(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _get_editable_target_action(setup) -> tuple[bpy.types.Action | None, object | None]:
+    """Return the active editable Action & Channelbag (prefers solved_action, falls back to source_action)."""
+    arm_obj = setup.armature_object
+    if arm_obj is None:
+        return None, None
+    for act in (setup.solved_action, setup.source_action):
+        if act is not None and getattr(act, "library", None) is None:
+            slot = compat.find_object_slot(act, arm_obj)
+            bag = compat.get_channelbag(act, slot)
+            if bag is not None:
+                return act, bag
+    return None, None
+
+
+class FOOTWORK_OT_clean_keyframes(bpy.types.Operator):
+    """Generate clean, artist-editable keyframes with Bezier handle types and Smart Contact Handles"""
+
+    bl_idname = "footwork.clean_keyframes"
+    bl_label = "Generate Clean Keyframes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None and (
+            setup.solved_action is not None or setup.source_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+
+        act, bag = _get_editable_target_action(setup)
+        if act is None or bag is None:
+            self.report({"ERROR"}, "No editable walk action found (localize linked action first).")
+            return {"CANCELLED"}
+
+        tol = max(1e-5, float(getattr(setup, "keyframe_clean_tolerance", 0.0025)))
+        interp = str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+        htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+        smart = bool(getattr(setup, "smart_contact_handles", True))
+        extrema = bool(getattr(setup, "clean_preserve_extrema", True))
+        step_int = (
+            max(2, int(getattr(setup, "keyframe_pose_step", 4)))
+            if getattr(setup, "keyframe_mode", "DENSE_LIVE") == "STEPPED_KEYPOSES"
+            else 0
+        )
+
+        before_k, after_k = compat.clean_channelbag_keyframes(
+            bag,
+            pos_tol=tol,
+            rot_tol=tol * 2.5,
+            interpolation=interp,
+            handle_type=htype,
+            preserve_extrema=extrema,
+            smart_contact_handles=smart,
+            step_interval=step_int,
+        )
+        act.update_tag()
+        setup.armature_object.update_tag(refresh={"DATA"})
+        pct = (1.0 - float(after_k) / float(max(1, before_k))) * 100.0
+        setup.status_message = f"Clean keys: {before_k} -> {after_k} (-{pct:.0f}%, {htype})"
+        self.report({"INFO"}, f"{setup.status_message} on '{act.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_set_handle_types(bpy.types.Operator):
+    """Apply interpolation and Bezier handle types across the active walk action without removing keys"""
+
+    bl_idname = "footwork.set_handle_types"
+    bl_label = "Apply Handle Types"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None and (
+            setup.solved_action is not None or setup.source_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+
+        act, bag = _get_editable_target_action(setup)
+        if act is None or bag is None:
+            self.report({"ERROR"}, "No editable walk action found.")
+            return {"CANCELLED"}
+
+        interp = str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+        htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+        smart = bool(getattr(setup, "smart_contact_handles", True))
+        count = compat.apply_fcurve_handle_types(
+            bag,
+            interpolation=interp,
+            handle_type=htype,
+            smart_contact_handles=smart,
+        )
+        act.update_tag()
+        setup.armature_object.update_tag(refresh={"DATA"})
+        self.report({"INFO"}, f"Applied {interp}/{htype} handles to {count} F-curves on '{act.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_smooth_fcurves(bpy.types.Operator):
+    """Smooth upper-body F-curves while protecting locked foot IK tracks from sliding"""
+
+    bl_idname = "footwork.smooth_fcurves"
+    bl_label = "Smooth Upper Body"
+    bl_options = {"REGISTER", "UNDO"}
+
+    iterations: bpy.props.IntProperty(name="Iterations", default=2, min=1, max=8)
+    strength: bpy.props.FloatProperty(name="Strength", default=0.5, min=0.05, max=1.0)
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None and (
+            setup.solved_action is not None or setup.source_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+
+        act, bag = _get_editable_target_action(setup)
+        if act is None or bag is None:
+            self.report({"ERROR"}, "No editable walk action found.")
+            return {"CANCELLED"}
+
+        foot_exclude = {s.bone_name for s in setup.foot_bones if s.bone_name}
+        htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+        smoothed = compat.smooth_channelbag_fcurves(
+            bag,
+            iterations=self.iterations,
+            strength=self.strength,
+            exclude_bones=foot_exclude,
+            handle_type=htype,
+        )
+        act.update_tag()
+        setup.armature_object.update_tag(refresh={"DATA"})
+        self.report(
+            {"INFO"},
+            f"Smoothed {smoothed} upper-body F-curves on '{act.name}' (feet kept locked).",
+        )
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_mirror_walk_action(bpy.types.Operator):
+    """Mirror Left/Right bone channels on the walk cycle and re-solve along the path"""
+
+    bl_idname = "footwork.mirror_walk_action"
+    bl_label = "Mirror L/R Walk"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None and (
+            setup.source_action is not None or setup.solved_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+
+        arm_obj = setup.armature_object
+        src_act = setup.source_action
+        # If source action is linked/read-only, localize it first so mirroring is non-destructive
+        if src_act is not None and getattr(src_act, "library", None) is not None:
+            src_act = library_rigs.localize_linked_action(arm_obj, src_act)
+            if src_act is not None:
+                setup.source_action = src_act
+
+        target_act = src_act if src_act is not None else setup.solved_action
+        if target_act is None:
+            self.report({"ERROR"}, "No walk action to mirror.")
+            return {"CANCELLED"}
+
+        slot = compat.find_object_slot(target_act, arm_obj)
+        bag = compat.get_channelbag(target_act, slot)
+        if bag is None:
+            self.report({"ERROR"}, f"Action '{target_act.name}' has no channelbag.")
+            return {"CANCELLED"}
+
+        live_handlers.push_suppress()
+        try:
+            mirrored = compat.mirror_channelbag_lr(bag)
+            target_act.update_tag()
+            footwork_solver.invalidate_rig_cache(arm_obj.name)
+            if target_act == setup.source_action and setup.path_object is not None:
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=True)
+                live_handlers.record_setup_signatures(setup)
+        finally:
+            live_handlers.pop_suppress()
+
+        self.report({"INFO"}, f"Mirrored {mirrored} L/R F-curve channel(s) on '{target_act.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_select_mapped_bones(bpy.types.Operator):
+    """Switch to Pose Mode and select all mapped FootWork rig control bones"""
+
+    bl_idname = "footwork.select_mapped_bones"
+    bl_label = "Select Mapped Bones"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        arm_obj = setup.armature_object
+
+        names = set()
+        for attr in (
+            "root_bone",
+            "pelvis_bone",
+            "spine_bone",
+            "neck_bone",
+            "head_bone",
+            "shoulder_l_bone",
+            "shoulder_r_bone",
+            "arm_l_bone",
+            "arm_r_bone",
+            "pole_l_bone",
+            "pole_r_bone",
+        ):
+            val = getattr(setup, attr, "")
+            if val:
+                names.add(val)
+        for s in setup.foot_bones:
+            if s.bone_name:
+                names.add(s.bone_name)
+
+        if context.active_object != arm_obj or context.mode != "POSE":
+            if context.active_object is not None and context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            compat.safe_select_objects(context, arm_obj, (arm_obj,))
+            bpy.ops.object.mode_set(mode="POSE")
+
+        selected_count = 0
+        for pb in arm_obj.pose.bones:
+            want = pb.name in names
+            try:
+                pb.select = want
+            except Exception:
+                try:
+                    pb.bone.select = want
+                except Exception:
+                    pass
+            if want:
+                selected_count += 1
+        self.report({"INFO"}, f"Selected {selected_count} mapped control bone(s) on '{arm_obj.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_create_path_shape(bpy.types.Operator):
+    """Create or replace the walk path with a ready-to-walk curve shape preset"""
+
+    bl_idname = "footwork.create_path_shape"
+    bl_label = "Path Shape Preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    shape: bpy.props.EnumProperty(
+        name="Path Shape",
+        items=[
+            ("LINE", "Straight Line", "Clean straight runway path"),
+            ("S_CURVE", "S-Curve", "Smooth sweeping S-bend path"),
+            ("CIRCLE_LOOP", "Circle Loop", "Closed cyclic circular loop path"),
+            ("FIGURE_8", "Figure-8 Loop", "Closed cyclic figure-eight loop path"),
+            ("STAIRS_RAMP", "Ramp / Incline", "Gradual uphill & downhill ramp path"),
+        ],
+        default="S_CURVE",
+    )
+    scale: bpy.props.FloatProperty(
+        name="Scale (m)",
+        description="Overall path size in meters",
+        default=6.0,
+        min=1.5,
+        max=50.0,
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return setup is not None and setup.armature_object is not None
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        setup = properties.get_active_setup(scene)
+        if setup is None or setup.armature_object is None:
+            return {"CANCELLED"}
+        arm_obj = setup.armature_object
+        origin = arm_obj.matrix_world.translation.copy()
+        fwd_v = Vector((0.0, -1.0, 0.0))
+        if setup.forward_axis == "+Y":
+            fwd_v = Vector((0.0, 1.0, 0.0))
+        elif setup.forward_axis == "+X":
+            fwd_v = Vector((1.0, 0.0, 0.0))
+        elif setup.forward_axis == "-X":
+            fwd_v = Vector((-1.0, 0.0, 0.0))
+        fwd_w = (arm_obj.matrix_world.to_3x3() @ fwd_v)
+        fwd_w.z = 0.0
+        if fwd_w.length_squared < 1e-6:
+            fwd_w = Vector((0.0, -1.0, 0.0))
+        else:
+            fwd_w.normalize()
+        left_w = Vector((0.0, 0.0, 1.0)).cross(fwd_w).normalized()
+        s = float(self.scale)
+        closed = False
+        pts: list[Vector] = []
+
+        if self.shape == "LINE":
+            for i in range(5):
+                t = float(i) / 4.0
+                pts.append(origin + fwd_w * (t * s))
+        elif self.shape == "S_CURVE":
+            for i in range(9):
+                t = float(i) / 8.0
+                lat = math.sin(t * 2.0 * math.pi) * (s * 0.24)
+                pts.append(origin + fwd_w * (t * s * 1.25) + left_w * lat)
+        elif self.shape == "CIRCLE_LOOP":
+            closed = True
+            rad = s * 0.35
+            center = origin + left_w * rad
+            for i in range(12):
+                ang = (float(i) / 12.0) * 2.0 * math.pi
+                pts.append(center - left_w * (math.cos(ang) * rad) + fwd_w * (math.sin(ang) * rad))
+        elif self.shape == "FIGURE_8":
+            closed = True
+            rad = s * 0.38
+            for i in range(16):
+                ang = (float(i) / 16.0) * 2.0 * math.pi
+                pts.append(
+                    origin
+                    + fwd_w * (math.sin(ang) * rad * 1.15)
+                    + left_w * (math.sin(2.0 * ang) * rad * 0.55)
+                )
+        else:  # STAIRS_RAMP
+            for i in range(9):
+                t = float(i) / 8.0
+                z_bump = math.sin(t * math.pi) * (s * 0.16)
+                pts.append(origin + fwd_w * (t * s * 1.35) + Vector((0.0, 0.0, z_bump)))
+
+        live_handlers.push_suppress()
+        try:
+            existing = setup.path_object if (setup.path_object and setup.path_object.name in bpy.data.objects) else None
+            cname = existing.name if existing is not None else f"FW_Path_{arm_obj.name}"
+            curve_obj = path_draw.build_bezier_curve_from_points(
+                context,
+                cname,
+                pts,
+                existing_curve=existing,
+                closed=closed,
+            )
+            setup.path_object = curve_obj
+            if self.shape == "STAIRS_RAMP":
+                setup.ground_mode = "CURVE_Z"
+            if setup.source_action is None and setup.root_bone and len(setup.foot_bones) > 0:
+                procedural_gait.generate_procedural_walk_action(scene, arm_obj, setup)
+            if setup.source_action is not None:
+                footwork_solver.solve_walk_on_path(scene, setup, force_reanalyze=False)
+                live_handlers.record_setup_signatures(setup)
+        finally:
+            live_handlers.pop_suppress()
+
+        self.report({"INFO"}, f"Created {self.shape.replace('_', ' ').title()} path '{curve_obj.name}'.")
+        return {"FINISHED"}
+
+
+class FOOTWORK_OT_snapshot_solved_action(bpy.types.Operator):
+    """Duplicate the solved walk action into a clean standalone take with chosen handle types"""
+
+    bl_idname = "footwork.snapshot_solved_action"
+    bl_label = "Snapshot Clean Take"
+    bl_options = {"REGISTER", "UNDO"}
+
+    clean_keys: bpy.props.BoolProperty(
+        name="Clean Keyframes on Take",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        setup = properties.get_active_setup(context.scene)
+        return (
+            setup is not None
+            and setup.armature_object is not None
+            and setup.solved_action is not None
+        )
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        setup = properties.get_active_setup(context.scene)
+        if setup is None or setup.armature_object is None or setup.solved_action is None:
+            return {"CANCELLED"}
+
+        arm_obj = setup.armature_object
+        src_solved = setup.solved_action
+        take_act = src_solved.copy()
+        base = f"FW_Take_{arm_obj.name}_{setup.gait_preset}"
+        idx = 1
+        while f"{base}_{idx:02d}" in bpy.data.actions:
+            idx += 1
+        take_act.name = f"{base}_{idx:02d}"
+        take_act.use_fake_user = True
+
+        msg_extra = ""
+        if self.clean_keys:
+            slot = compat.find_object_slot(take_act, arm_obj)
+            bag = compat.get_channelbag(take_act, slot)
+            if bag is not None:
+                tol = max(1e-5, float(getattr(setup, "keyframe_clean_tolerance", 0.0025)))
+                interp = str(getattr(setup, "keyframe_interpolation", "BEZIER"))
+                htype = str(getattr(setup, "keyframe_handle_type", "AUTO_CLAMPED"))
+                smart = bool(getattr(setup, "smart_contact_handles", True))
+                extrema = bool(getattr(setup, "clean_preserve_extrema", True))
+                bk, ak = compat.clean_channelbag_keyframes(
+                    bag,
+                    pos_tol=tol,
+                    rot_tol=tol * 2.5,
+                    interpolation=interp,
+                    handle_type=htype,
+                    preserve_extrema=extrema,
+                    smart_contact_handles=smart,
+                )
+                take_act.update_tag()
+                msg_extra = f" ({bk} -> {ak} keys, {htype})"
+
+        self.report({"INFO"}, f"Saved clean take '{take_act.name}'{msg_extra}.")
+        return {"FINISHED"}
+
+
 CLASSES = (
     FOOTWORK_OT_quick_walk_path,
     FOOTWORK_OT_assign_from_selection,
@@ -1890,5 +2461,12 @@ CLASSES = (
     FOOTWORK_OT_copy_setup_to_selected,
     FOOTWORK_OT_export_preset,
     FOOTWORK_OT_import_preset,
+    FOOTWORK_OT_clean_keyframes,
+    FOOTWORK_OT_set_handle_types,
+    FOOTWORK_OT_smooth_fcurves,
+    FOOTWORK_OT_mirror_walk_action,
+    FOOTWORK_OT_select_mapped_bones,
+    FOOTWORK_OT_create_path_shape,
+    FOOTWORK_OT_snapshot_solved_action,
     path_draw.FOOTWORK_OT_draw_walk_path,
 )
